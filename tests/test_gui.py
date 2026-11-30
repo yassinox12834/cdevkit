@@ -678,8 +678,10 @@ class LauncherWindowTests(unittest.TestCase):
     def test_vectorisation_report_names_the_loops(self):
         self.source("vec.cpp", "void axpy(float* __restrict__ y, const float* __restrict__ x, float a, int n) {\n"
                                "    for (int i = 0; i < n; ++i) y[i] += a * x[i];\n}\n"
-                               "int find(const int* a, int n) {\n"
-                               "    for (int i = 0; i < n; ++i) if (a[i] == 7) return i;\n    return -1;\n}\n"
+                               # A printf call in the body is never vectorised, by any GCC version. (An early-exit search
+                               # loop is: GCC 14 and newer vectorise those, so the test must not use one.)
+                               "void show(const int* a, int n) {\n"
+                               "    for (int i = 0; i < n; ++i) __builtin_printf(\"%d\\n\", a[i]);\n}\n"
                                "int main() { return 0; }\n")
         out = self.run_and_wait(mode="vec")
         self.assertIn("vec.cpp:2: ✓ vectorised", out)
