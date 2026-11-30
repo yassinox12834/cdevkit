@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from devkit import project, project_template, toolchain  # noqa: E402
+from devkit import codetools, hints, project, project_template, signatures, templates, toolchain  # noqa: E402
 from devkit.packs import ALL_COMPONENTS, PACKS, install_order  # noqa: E402
 from devkit.vscode_settings import merge_settings, toolchain_settings  # noqa: E402
 
@@ -157,6 +157,7 @@ EXAMPLE_STANDARDS = {
     "cpp/01_hello.cpp": "c++98", "cpp/02_vectors_algorithms.cpp": "c++11", "cpp/03_classes.cpp": "c++11",
     "cpp/04_cpp20_features.cpp": "c++20", "cpp/05_cpp23_expected.cpp": "c++23",
     "cpp/06_image_mandelbrot.cpp": "c++17", "cpp/07_image_shapes.cpp": "c++17",
+    "cpp/08_max_subarray.cpp": "c++11",
 }
 # file -> minimum GCC major, when the library needs more than the -std flag does.
 # GCC 11 accepts -std=c++23 but its library has no <expected> yet.
@@ -164,6 +165,18 @@ EXAMPLE_MIN_GCC = {"cpp/05_cpp23_expected.cpp": 12}
 
 
 class ExampleTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_GCC, "gcc not installed")
+    def test_max_subarray_example_passes_its_samples(self):
+        src = EXAMPLES / "cpp" / "08_max_subarray.cpp"
+        samples = toolchain.find_samples(src)
+        self.assertEqual([s.name for s in samples], ["sample", "2", "3"])
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "ms"
+            subprocess.run(["g++", "-std=c++11", "-O2", str(src), "-o", str(exe)], check=True)
+            for smp in samples:
+                got = subprocess.run([str(exe)], input=smp.input.read_text(), capture_output=True, text=True).stdout
+                self.assertTrue(toolchain.compare_output(got, smp.expected.read_text())[0], smp.name)
+
     def test_every_example_is_listed(self):
         found = {str(p.relative_to(EXAMPLES)).replace("\\", "/") for p in EXAMPLES.rglob("*.c*")}
         self.assertEqual(found, set(EXAMPLE_STANDARDS))
@@ -367,6 +380,375 @@ class ProjectTests(unittest.TestCase):
                 project.MAX_FILES = old
             self.assertTrue(scan.truncated)
             self.assertEqual(len(list(scan.root.files())), 5)
+
+
+class HintTests(unittest.TestCase):
+    """1.5.0: plain-English hints under GCC's own messages."""
+
+    def test_common_errors_get_a_hint(self):
+        cases = {
+            "a.cpp:5:5: error: expected ';' before 'return'": "semicolon",
+            "a.cpp:3:5: error: 'cout' was not declared in this scope; did you mean 'std::cout'?": "std::cout",
+            "a.cpp:3:5: error: 'total' was not declared in this scope": "'total' is unknown",
+            "a.c:4:3: warning: implicit declaration of function 'printf'": "#include",
+            "a.c:1:10: fatal error: mylib.h: No such file or directory": "mylib.h",
+            "/usr/bin/ld: a.o: in function `main': undefined reference to `area'": "'area'",
+            "ld: undefined reference to `main'": "no main()",
+            "a.c:9:1: warning: control reaches end of non-void function": "return",
+            "a.cpp:7:21: warning: comparison of integer expressions of different signedness": "size_t",
+            "a.cpp:2:1: error: stray '\\302' in program": "invalid character",
+        }
+        for line, expected in cases.items():
+            found = hints.hints_for([line])
+            self.assertTrue(found, line)
+            self.assertIn(expected, found[0], line)
+
+    def test_each_hint_once_and_at_most_the_limit(self):
+        lines = ["a.cpp:1:1: error: expected ';' before 'x'"] * 5 + [
+            f"a.cpp:{i}:1: error: 'v{i}' was not declared in this scope" for i in range(9)]
+        found = hints.hints_for(lines, limit=4)
+        self.assertEqual(len(found), 4)
+        self.assertEqual(sum("semicolon" in h for h in found), 1)
+
+    def test_no_hint_for_clean_output(self):
+        self.assertEqual(hints.hints_for(["Saved image.bmp", "✓ Built a in 0.2 s"]), [])
+
+    def test_crash_hints(self):
+        self.assertIn("index", hints.crash_hint(toolchain._NTSTATUS[0xC0000005]))
+        self.assertIn("recursion", hints.crash_hint(toolchain._NTSTATUS[0xC00000FD]))
+        self.assertIn("division", hints.crash_hint("killed by signal SIGFPE"))
+        self.assertIsNone(hints.crash_hint("exit code 3"))
+
+
+class NewFileTemplateTests(unittest.TestCase):
+    """1.5.0: New file (Ctrl+N) templates. (Once also named TemplateTests, which hid the
+    project-template tests above: two classes with one name, only the second ran.)"""
+
+    def test_names(self):
+        self.assertEqual(templates.clean_name("My file", "cpp"), "My_file.cpp")
+        self.assertEqual(templates.clean_name("algo.C", "cpp"), "algo.c")
+        self.assertEqual(templates.clean_name("  ", "c"), "main.c")
+        self.assertEqual(templates.clean_name("../../evil", "c"), "evil.c")     # never leaves the folder
+
+    def test_does_not_overwrite_unless_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = templates.create(Path(tmp), "sum", "cpp_contest")
+            self.assertEqual([f.name for f in files], ["sum.cpp", "sum.in", "sum.out"])
+            with self.assertRaises(FileExistsError):
+                templates.create(Path(tmp), "sum", "cpp_contest")
+            templates.create(Path(tmp), "sum", "cpp_hello", overwrite=True)
+            self.assertIn("iostream", (Path(tmp) / "sum.cpp").read_text())
+
+    @unittest.skipUnless(HAS_GCC, "gcc missing")
+    def test_every_template_compiles_without_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for t in templates.TEMPLATES:
+                src = templates.create(Path(tmp), t.key, t.key)[0]
+                cc = "gcc" if t.lang == "c" else "g++"
+                std = "-std=c17" if t.lang == "c" else "-std=c++17"
+                r = subprocess.run([cc, std, "-Wall", "-Wextra", "-Werror", str(src), "-o", str(src.with_suffix(".bin"))],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{t.key}: {r.stderr}")
+
+    @unittest.skipUnless(HAS_GCC, "gcc missing")
+    def test_contest_template_matches_its_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, sample, answer = templates.create(Path(tmp), "c", "cpp_contest")
+            exe = src.with_suffix(".bin")
+            subprocess.run(["g++", "-std=c++17", str(src), "-o", str(exe)], check=True)
+            out = subprocess.run([str(exe)], input=sample.read_text(), capture_output=True, text=True).stdout
+            self.assertTrue(toolchain.compare_output(out, answer.read_text())[0])
+
+
+class CodeToolTests(unittest.TestCase):
+    """1.5.0: the text logic behind the editor, the assembly view and the vectorisation report."""
+
+    def test_indent_after_an_opening_brace_or_label(self):
+        self.assertEqual(codetools.indent_after("int main() {"), "    ")
+        self.assertEqual(codetools.indent_after("    if (x) {  // why"), "        ")
+        self.assertEqual(codetools.indent_after("    return 0;"), "    ")
+        self.assertEqual(codetools.indent_after("public:"), "    ")
+        self.assertEqual(codetools.indent_after('    puts("{"); // }'), "    ")   # brace in a string
+
+    def test_closing_brace_dedents_only_blank_starts(self):
+        self.assertEqual(codetools.dedent_for_closer("        "), "    ")
+        self.assertEqual(codetools.dedent_for_closer("  "), "")
+        self.assertIsNone(codetools.dedent_for_closer("    x = 1;"))
+
+    def test_toggle_comment_round_trip(self):
+        lines = ["    int a = 1;", "", "        a++;"]
+        on = codetools.toggle_comment(lines)
+        self.assertEqual(on, ["    // int a = 1;", "", "    //     a++;"])
+        self.assertEqual(codetools.toggle_comment(on), lines)
+        self.assertEqual(codetools.toggle_comment(["", "  "]), ["", "  "])
+
+    def test_parse_diagnostics_keeps_the_worst_per_line_and_this_file_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "a.cpp"
+            src.write_text("int main(){}\n")
+            lines = [
+                "a.cpp: In function 'int main()':",
+                "a.cpp:3:5: warning: unused variable 'x' [-Wunused-variable]",
+                "a.cpp:3:9: error: 'y' was not declared in this scope",
+                f"{src}:7:1: note: in expansion of macro",
+                "other.h:2:1: error: something in a header",
+                "a.cpp:12: fatal error: missing.h: No such file or directory",
+            ]
+            diags = codetools.parse_diagnostics(lines, src, Path(d))
+        self.assertEqual([(x.line, x.severity) for x in diags], [(3, "error"), (7, "note"), (12, "error")])
+        self.assertEqual(diags[0].column, 9)
+        self.assertIn("'y' was not declared", diags[0].message)
+
+    def test_clean_assembly_maps_source_lines_and_drops_noise(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "k.c"
+            src.write_text("int twice(int x) {\n    return 2 * x;\n}\n")
+            asm = "\n".join([
+                '\t.file\t"k.c"', "\t.text", '\t.file 1 "k.c"', "\t.globl\ttwice", "\t.type\ttwice, @function",
+                "twice:", ".LFB0:", "\t.loc 1 1 18", "\t.cfi_startproc", "\t.loc 1 2 5",
+                "\tlea\teax, [rdi+rdi]   # comment", "\t.loc 1 3 1", "\tret", "\t.cfi_endproc",
+                "helper_from_header:", '\t.loc 2 9 1', "\tret",
+            ])
+            out = codetools.clean_assembly(asm, src)
+        self.assertEqual(out[0], "twice:")
+        self.assertIn("    ; 2: return 2 * x;", out)
+        self.assertIn("        lea eax, [rdi+rdi]", out)
+        self.assertFalse(any(".cfi" in ln or ".LFB0" in ln or "#" in ln for ln in out))
+        self.assertNotIn("helper_from_header:", out)        # no line of k.c inside: left out
+
+    def test_vectorisation_report_one_entry_per_loop(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "v.cpp"
+            src.write_text("\n".join(f"line{i}" for i in range(1, 21)) + "\n")
+            lines = [
+                "v.cpp:9:31: optimized: loop vectorized using 16 byte vectors",
+                "v.cpp:9:31: optimized: loop vectorized using 8 byte vectors",
+                "v.cpp:14:31: missed: couldn't vectorize loop",
+                "v.cpp:15:20: missed: not vectorized: complicated access pattern.",
+                "v.cpp:18:5: missed: statement clobbers memory: foo ();",
+                "other.h:3:1: optimized: loop vectorized using 16 byte vectors",
+            ]
+            rep = codetools.vectorisation_report(lines, src, Path(d))
+        self.assertEqual([(r.line, r.vectorised) for r in rep], [(9, True), (14, False)])
+        self.assertEqual(rep[0].detail, "16 byte vectors")
+        self.assertEqual(rep[1].code, "line14")
+        self.assertIn("order GCC cannot follow", codetools.explain_reason(rep[1].detail))
+
+    def test_assembly_and_vectorise_commands(self):
+        src = Path("/tmp/x/a.cpp")
+        opts = toolchain.BuildOptions(optimisation="-O2", debug=False, static=True)
+        asm = toolchain.assembly_command("g++", src, toolchain.assembly_path(src), opts)
+        self.assertIn("-S", asm)
+        self.assertIn("-g", asm)                             # needed to map instructions to lines
+        self.assertNotIn("-static", asm)
+        self.assertEqual(asm[asm.index("-o") + 1], str(src.parent / "build" / "a.s"))
+        vec = toolchain.vectorise_command("g++", src, opts)
+        self.assertIn("-O3", vec)
+        self.assertNotIn("-O2", vec)
+        self.assertIn("-fopt-info-vec-missed", vec)
+        self.assertIn("-c", vec)
+        self.assertEqual(set(toolchain.NO_RUN_MODES) <= set(toolchain.MODE_KEYS), True)
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_real_assembly_has_source_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "s.c"
+            src.write_text("int sq(int x) {\n    return x * x;\n}\n")
+            out = toolchain.assembly_path(src)
+            out.parent.mkdir()
+            cmd = toolchain.assembly_command("gcc", src, out, toolchain.BuildOptions(language="c", standard="c17",
+                                                                                     optimisation="-O2"))
+            subprocess.run(cmd, check=True, cwd=d)
+            lines = codetools.clean_assembly(out.read_text(), src)
+        self.assertTrue(any(ln.startswith("sq") for ln in lines))
+        self.assertIn("    ; 2: return x * x;", lines)
+        self.assertTrue(any("imul" in ln or "mul" in ln for ln in lines))
+
+
+class JudgeTests(unittest.TestCase):
+    """1.5.0: all samples, verdicts, memory checks, peak memory, comparing optimisation levels."""
+
+    def touch(self, folder: Path, *names: str) -> None:
+        for n in names:
+            (folder / n).parent.mkdir(parents=True, exist_ok=True)
+            (folder / n).write_text("1\n")
+
+    def test_samples_in_every_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.touch(d, "a.cpp", "a.in", "a.out", "a.2.in", "a.2.ans", "a-10.in", "a-10.out", "a_3.in",
+                       "a_3.out", "a.9.in",                          # no answer: skipped
+                       "tests/1.in", "tests/1.out", "tests/2.in", "tests/2.out")
+            names = [s.name for s in toolchain.find_samples(d / "a.cpp")]
+        self.assertEqual(names, ["sample", "2", "3", "10", "tests/1", "tests/2"])
+
+    def test_shared_folder_keeps_each_programs_samples(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.touch(d, "a.cpp", "b.cpp", "tests/a-1.in", "tests/a-1.out", "tests/b-1.in", "tests/b-1.out")
+            self.assertEqual([s.name for s in toolchain.find_samples(d / "b.cpp")], ["tests/b-1"])
+            self.touch(d, "c.cpp", "samples/1.in", "samples/1.out", "samples/a-2.in", "samples/a-2.out")
+            self.assertEqual([s.name for s in toolchain.find_samples(d / "c.cpp")], ["samples/1"])
+
+    def test_expected_output_alone_runs_with_empty_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.touch(d, "hello.c", "hello.out")
+            (sample,) = toolchain.find_samples(d / "hello.c")
+        self.assertIsNone(sample.input)
+        self.assertEqual(sample.expected.name, "hello.out")
+
+    def test_verdicts(self):
+        R = toolchain.RunResult
+        self.assertEqual(toolchain.verdict(R(0, "42\n", 0.01), "42")[0], "AC")
+        self.assertEqual(toolchain.verdict(R(0, "41\n", 0.01), "42")[0], "WA")
+        self.assertEqual(toolchain.verdict(R(None, "", 2.0, timed_out=True), "42")[0], "TLE")
+        self.assertEqual(toolchain.verdict(R(1, "42\n", 0.01), "42")[0], "RE")     # right output, wrong exit
+        self.assertEqual(toolchain.verdict(R(None, "", 0), "42")[0], "RE")
+
+    def test_memory_checks_flags(self):
+        opts = toolchain.BuildOptions(sanitize=True, static=True, ub_trap=True)
+        cmd = toolchain.build_command("g++", [Path("a.cpp")], Path("a"), opts)
+        if toolchain.sanitizers_supported():
+            self.assertIn("-fsanitize=address,undefined", cmd)
+            self.assertNotIn("-static", cmd)                      # the sanitizer runtime is shared only
+            self.assertNotIn("-fsanitize-undefined-trap-on-error", cmd)
+        else:
+            self.assertNotIn("-fsanitize=address,undefined", cmd)
+        for variant in (toolchain.standalone_options, toolchain.assembly_options, toolchain.vectorise_options,
+                        lambda o: toolchain.compare_options(o, "-O2")):
+            self.assertFalse(variant(opts).sanitize)
+        env = toolchain.sanitizer_env({})
+        self.assertIn("halt_on_error=1", env["ASAN_OPTIONS"])
+
+    def test_sanitizer_hints(self):
+        found = hints.sanitizer_hints(["==9==ERROR: AddressSanitizer: heap-use-after-free on address 0x6",
+                                       "x.c:4:9: runtime error: signed integer overflow: 2147483647 + 1",
+                                       "SUMMARY: AddressSanitizer: heap-use-after-free x.c:4"])
+        self.assertEqual(len(found), 2)
+        self.assertIn("after delete", found[0])
+        self.assertIn("long long", found[1])
+        self.assertEqual(hints.sanitizer_hints(["all good"]), [])
+
+    def test_compare_table(self):
+        rows = toolchain.compare_table([("-O0", [0.4, 0.5, 0.6], 20_000), ("-O2", [0.1, 0.1], 18_000),
+                                        ("-O3", [], 0)])
+        self.assertIn("speed-up", rows[0])
+        self.assertIn("1.0x", rows[1])
+        self.assertIn("5.0x", rows[2])
+        self.assertIn("failed", rows[3])
+        self.assertEqual(toolchain.compare_path(Path("/p/a.cpp"), "-O2").name,
+                         "a-O2" + (".exe" if toolchain.system.IS_WINDOWS else ""))
+
+    def test_format_bytes(self):
+        fb = toolchain.system.format_bytes
+        self.assertEqual(fb(512), "512 B")
+        self.assertEqual(fb(1536), "1.5 KB")
+        self.assertEqual(fb(3 * 1024 * 1024), "3.0 MB")
+        self.assertEqual(fb(None), "?")
+
+    def test_new_modes_are_listed(self):
+        for key in ("tests", "compare"):
+            self.assertIn(key, toolchain.MODE_KEYS)
+            self.assertTrue(toolchain.MODE_HELP[key])
+
+    @unittest.skipUnless(HAS_GCC and sys.platform != "win32", "the helper is for Linux and macOS")
+    def test_peak_memory_through_the_helper(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = toolchain.system.APP_DIR
+            toolchain.system.APP_DIR = Path(d)
+            try:
+                helper = toolchain.memory_helper()
+                self.assertIsNotNone(helper)
+                self.assertEqual(toolchain.memory_helper(), helper)            # built once
+                stats = Path(d) / "s.mem"
+                proc = subprocess.Popen([helper, str(stats), sys.executable, "-c",
+                                         "x = bytearray(60_000_000); print(len(x))"], stdout=subprocess.PIPE)
+                proc.stdout.read()
+                rc, peak = toolchain.system.wait_with_usage(proc, stats)
+                proc.stdout.close()
+                self.assertEqual(rc, 0)
+                self.assertGreater(peak, 55_000_000)
+                self.assertLess(peak, 150_000_000)        # the program's, not the test runner's
+                self.assertFalse(stats.exists())
+                crash = subprocess.run([helper, str(stats), sys.executable, "-c", "import os; os.abort()"])
+                self.assertEqual(crash.returncode, -6)     # the signal is passed through
+                self.assertEqual(subprocess.run([helper, str(stats), sys.executable, "-c",
+                                                 "raise SystemExit(7)"]).returncode, 7)
+            finally:
+                toolchain.system.APP_DIR = old
+
+
+class EditorHelpTests(unittest.TestCase):
+    """Parameter hints, matching brackets, word marks and line moves (the logic, without Qt)."""
+
+    CODE = """#include <stdio.h>
+/* not a function: f(x, y) */
+static long long gcd(long long a, long long b) { return b ? gcd(b, a % b) : a; }
+int add(int, int);
+const std::string &Grid::cell(int row, int col) const { return x; }
+template <typename T>
+T clamp_to(T v, T lo, T hi) { return v; }
+int main(void) {
+    printf("%d", add(1, 2));
+    Point p(1, 2);
+    std::cout << twice(3);
+    return 0;
+}
+"""
+
+    def test_functions_of_the_file(self):
+        found = {s.name: (s.line, s.params) for s in signatures.file_functions(self.CODE)}
+        self.assertEqual(found["gcd"], (3, ["long long a", "long long b"]))
+        self.assertEqual(found["add"], (4, ["int", "int"]))
+        self.assertEqual(found["Grid::cell"], (5, ["int row", "int col"]))
+        self.assertEqual(found["clamp_to"], (7, ["T v", "T lo", "T hi"]))
+        self.assertEqual(found["main"], (8, []))
+        for wrong in ("f", "printf", "p", "twice"):                 # comment, call, object, stream
+            self.assertNotIn(wrong, found)
+
+    def test_call_at_the_cursor(self):
+        self.assertEqual(signatures.call_at('printf("a, (b", x'), ("printf", 1))   # string contents ignored
+        self.assertEqual(signatures.call_at("gcd(1, add(2, "), ("add", 1))
+        self.assertEqual(signatures.call_at("std::sort(v.begin(), v.end(), "), ("std::sort", 2))
+        self.assertEqual(signatures.call_at("std::max<int>(a, "), ("std::max", 1))
+        for outside in ("if (x", "a[f(1)", "x = 3; y", "f(1); g", "for (int i = 0; "):
+            self.assertIsNone(signatures.call_at(outside), outside)
+
+    def test_signatures_and_overloads(self):
+        own = signatures.file_functions(self.CODE)
+        sigs = signatures.signatures_for("add", own)
+        self.assertEqual(sigs[0].line, 4)
+        sort = signatures.signatures_for("std::sort", own)
+        self.assertEqual(len(sort), 2)
+        self.assertEqual(signatures.best_overload(sort, 2), 1)          # the overload with comp
+        printf = signatures.signatures_for("printf", own)[0]
+        self.assertEqual(printf.param_for(5), 1)                        # every extra argument is "..."
+        self.assertIsNone(sort[0].param_for(2))
+        self.assertIn("formatted", printf.doc)
+        self.assertGreater(len(signatures.LIBRARY), 70)
+
+    def test_matching_bracket(self):
+        t = 'int f(int a) { if (x["("]) { g(a); } }'
+        self.assertEqual(codetools.matching_bracket(t, 5), (5, 11))
+        self.assertEqual(codetools.matching_bracket(t, 13), (13, 37))
+        self.assertEqual(codetools.matching_bracket(t, len(t)), (37, 13))   # just after a }
+        self.assertIsNone(codetools.matching_bracket("ab", 1))
+        self.assertIsNone(codetools.matching_bracket("f(1", 1))           # never closed
+
+    def test_word_at(self):
+        self.assertEqual(codetools.word_at("  int total = 0;", 8), (6, 11))
+        self.assertIsNone(codetools.word_at("x = 12", 5))                 # a number, not a name
+        self.assertIsNone(codetools.word_at("a + b", 2))
+
+    def test_move_and_duplicate_lines(self):
+        L = list("abcd")
+        self.assertEqual(codetools.move_lines(L, 1, 2, -1), (list("bcad"), 0, 1))
+        self.assertEqual(codetools.move_lines(L, 1, 2, 1), (list("adbc"), 2, 3))
+        self.assertIsNone(codetools.move_lines(L, 0, 0, -1))
+        self.assertIsNone(codetools.move_lines(L, 3, 3, 1))
+        self.assertEqual(codetools.duplicate_lines(list("abc"), 1, 1, 1), (list("abbc"), 2, 2))
+        self.assertEqual(codetools.duplicate_lines(list("abc"), 0, 1, -1), (list("ababc"), 0, 1))
 
 
 if __name__ == "__main__":

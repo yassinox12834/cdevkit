@@ -26,11 +26,20 @@ Small programs to check that the toolchain and the launcher work. Open any file 
 | `cpp/05_cpp23_expected.cpp` | C++23 | `std::expected` (GCC 12+) | `1 / 0 failed: division by zero` |
 | `cpp/06_image_mandelbrot.cpp` | C++17 | Heavy maths, optimisation | `mandelbrot.bmp` and the time taken |
 | `cpp/07_image_shapes.cpp` | C++17 | Drawing lines and circles pixel by pixel | `shapes.bmp` |
+| `cpp/08_max_subarray.cpp` | C++11 | **Test all samples**: three `.in` / `.out` pairs next to it | `✓ All 3 tests passed` |
 
 The images are saved as `.bmp` in the folder the program runs from. With the launcher, that is the folder of the source file. `.bmp` opens without extra software on Windows, macOS and Linux.
 
-## Three things worth trying
+## Things worth trying
 
 1. **The standard selector.** Open `cpp/04_cpp20_features.cpp`, choose `c++17` and run: you get errors such as `'concept' does not name a type`. Switch to `c++20` and it works.
 2. **Optimisation.** Run `cpp/06_image_mandelbrot.cpp` with `-O0`, then with `-O3`, and compare the time it prints. Expect `-O3` to be several times faster.
 3. **Crashes and undefined behaviour.** Run `c/04_crash_demo.c` with the argument `overflow`: it prints a meaningless number and carries on. Switch on **Stop on undefined behaviour** and run again: now it stops with an "illegal instruction" error. That switch catches bugs that would otherwise go unnoticed.
+4. **Test all samples.** Open `cpp/08_max_subarray.cpp`, choose **Test all samples** in *What F5 does* and press
+   `F5`: each of its three samples gets a verdict, a time and the memory it used. Now change the two
+   `long long` to `int` and run again: sample 3 gives *Wrong answer* (an `int` cannot hold 4 000 000 000).
+5. **Memory checks** (Linux and macOS). Run `c/04_crash_demo.c` with the argument `null`: a bare
+   "segmentation fault". Switch on **Memory checks** and run again: AddressSanitizer names the line that
+   read the null pointer, and a hint says what it means.
+6. **Compare optimisation levels.** Open `cpp/06_image_mandelbrot.cpp`, choose **Compare optimisation levels**
+   and set *Number of runs* to 3: one table with the time and size at `-O0`, `-O2` and `-O3`.

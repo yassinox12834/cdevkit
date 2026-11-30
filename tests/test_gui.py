@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 try:
     from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtGui import QColor
     from PySide6.QtWidgets import QApplication, QScrollArea
     HAS_QT = True
 except ImportError:            # the toolkit is optional for the logic tests
@@ -91,6 +92,12 @@ def collect() -> None:
     may run on a worker thread, and Qt objects with timers must die on their own thread."""
     QApplication.processEvents()
     gc.collect()
+
+
+def replace_text(editor, text: str) -> None:
+    """Like typing it: setPlainText would reset the "unsaved" flag."""
+    editor.selectAll()
+    editor.insertPlainText(text)
 
 
 def idle(tasks) -> bool:
@@ -280,6 +287,7 @@ class LauncherWindowTests(unittest.TestCase):
     def tearDown(self):
         self.window.stop()
         wait_until(lambda: idle(self.window.tasks), 20)
+        self.window.editor_panel.editor.document().setModified(False)   # no "Save changes?" box
         self.window.close()
         self.window.deleteLater()                 # destroy now, while Qt is running
         wait_until(lambda: False, 0.1)
@@ -289,6 +297,7 @@ class LauncherWindowTests(unittest.TestCase):
         system.reset_cancel()
 
     def source(self, name: str, code: str) -> Path:
+        self.window.editor_panel.editor.document().setModified(False)
         path = self.dir / name
         path.write_text(code, encoding="utf-8")
         self.window.set_file(path)
@@ -446,12 +455,14 @@ class LauncherWindowTests(unittest.TestCase):
     def test_run_button_and_fields_follow_the_mode(self):
         self.set_mode("check")
         self.assertIn("Check", self.window.b_run.text())
-        self.assertFalse(self.window.expected_box.isHidden())
+        self.assertTrue(self.window.expected_box.isVisibleTo(self.window))
         self.set_mode("bench")
-        self.assertTrue(self.window.expected_box.isHidden())
+        self.assertFalse(self.window.expected_box.isVisibleTo(self.window))
         self.assertFalse(self.window.runs_row.isHidden())
+        self.assertTrue(self.window.limit_row.isHidden())
         self.set_mode("here")
         self.assertTrue(self.window.runs_row.isHidden())
+        self.assertFalse(self.window.limit_row.isHidden())
 
     def test_standalone_executable_goes_to_dist(self):
         self.source("tool.c", '#include <stdio.h>\nint main(void){puts("standalone");return 0;}\n')
@@ -505,6 +516,450 @@ class LauncherWindowTests(unittest.TestCase):
         self.set_mode("bench")
         self.window._save()
         self.assertEqual(self.window.settings.get("run_mode"), "bench")
+
+    # ------------------------------------------------------------ 1.5.0
+    def test_failed_build_explains_the_error(self):
+        self.source("bad.cpp", "#include <iostream>\nint main() {\n    cout << 1\n    return 0;\n}\n")
+        out = self.run_and_wait()
+        self.assertIn("build failed", out)
+        self.assertIn("hint:", out)
+        self.assertIn("std::cout", out)
+
+    def test_hints_can_be_turned_off(self):
+        self.window.checks["hints"].setChecked(False)
+        try:
+            self.source("bad2.c", "int main(void) { return x; }\n")
+            out = self.run_and_wait()
+            self.assertIn("build failed", out)
+            self.assertNotIn("hint:", out)
+        finally:
+            self.window.checks["hints"].setChecked(True)
+
+    def test_new_file_from_template_is_selected_and_runs(self):
+        from devkit import templates
+        self.open_and_wait(self.dir)
+        src = templates.create(self.dir, "hello", "c_hello")[0]
+        self.window.set_file(src)
+        self.window.stdin_box.setPlainText("2 40")
+        out = self.run_and_wait()
+        self.assertIn("2 + 40 = 42", out)
+
+    def test_palette_finds_files_and_actions(self):
+        from devkit import qt as ui
+        (self.dir / "alpha.c").write_text("int main(void){return 0;}\n")
+        (self.dir / "beta.cpp").write_text("int main(){}\n")
+        self.open_and_wait(self.dir)
+        items = self.window._palette_items()
+        titles = [i["title"] for i in items]
+        self.assertIn("alpha.c", titles)
+        self.assertIn("beta.cpp", titles)
+        self.assertTrue(any(t.startswith("Standard: ") for t in titles))
+        pal = ui.CommandPalette(self.window, items)
+        pal.field.setText("bet")
+        self.assertTrue(pal.list.item(0).text().startswith("beta.cpp"))
+        pal.dialog.close()
+
+    def test_appearance_switch_keeps_the_output(self):
+        from devkit import qt as ui
+        self.window.console.write("error: kept across themes")
+        for look in ("light", "dark", "system"):
+            ui.apply_theme(appearance=look)
+            self.assertIn("kept across themes", self.window.console.toPlainText())
+        ui.apply_theme(appearance="dark", accent="green")
+        self.assertEqual(ui.ACCENT, ui.ACCENTS["green"][0])
+        ui.apply_theme(accent="blue")
+
+    # ------------------------------------------------------------ 1.5.0 (editor)
+    def test_editor_shows_the_chosen_file(self):
+        src = self.source("show.c", "int main(void) {\n    return 0;\n}\n")
+        panel = self.window.editor_panel
+        self.assertEqual(panel.path, src.resolve())
+        self.assertIn("return 0;", panel.editor.toPlainText())
+        self.assertFalse(panel.dirty)
+        self.assertFalse(panel.editor.isReadOnly())
+
+    def test_f5_saves_the_editor_before_building(self):
+        self.source("edit.cpp", '#include <cstdio>\nint main(){std::puts("old");}\n')
+        ed = self.window.editor_panel.editor
+        replace_text(ed, ed.toPlainText().replace("old", "new"))
+        self.assertTrue(self.window.editor_panel.dirty)
+        out = self.run_and_wait()
+        self.assertIn("new", out)
+        self.assertFalse(self.window.editor_panel.dirty)
+        self.assertIn('"new"', (self.dir / "edit.cpp").read_text())
+
+    def test_failed_build_underlines_the_line_and_double_click_goes_there(self):
+        self.source("err.cpp", "int main() {\n    int a = 1;\n    return b;\n}\n")
+        self.run_and_wait()
+        ed = self.window.editor_panel.editor
+        self.assertTrue(wait_until(lambda: bool(ed.diagnostics), 5))
+        marks = {d.line: d.severity for d in ed.diagnostics}
+        self.assertEqual(marks.get(3), "error")
+        self.assertEqual(marks.get(2), "warning")          # unused variable a
+        ed.go_to(1)
+        self.assertTrue(self.window._open_location("err.cpp", 3, 12))
+        self.assertEqual(ed.textCursor().blockNumber(), 2)
+        self.assertEqual(ed.textCursor().positionInBlock(), 11)
+        ed.insertPlainText("x")                            # editing clears the old marks
+        self.assertEqual(ed.diagnostics, [])
+
+    def test_editor_follows_a_change_made_elsewhere(self):
+        src = self.source("outside.c", "int main(void) { return 0; }\n")
+        time.sleep(0.05)
+        src.write_text("int main(void) { return 7; }\n")
+        panel = self.window.editor_panel
+        self.assertTrue(wait_until(lambda: "return 7" in panel.editor.toPlainText(), 5))
+        self.assertFalse(panel.dirty)
+
+    def test_unsaved_changes_ask_before_switching(self):
+        from PySide6.QtWidgets import QMessageBox
+        self.source("one.c", "int main(void) { return 1; }\n")
+        panel = self.window.editor_panel
+        replace_text(panel.editor, "int main(void) { return 11; }\n")
+        other = self.dir / "two.c"
+        other.write_text("int main(void) { return 2; }\n")
+
+        def press(label):
+            def fake_exec(box):
+                for b in box.buttons():
+                    if b.text() == label:
+                        box._clicked = b
+                return 0
+            return fake_exec
+        with mock.patch.object(QMessageBox, "exec", press("Cancel")), \
+                mock.patch.object(QMessageBox, "clickedButton", lambda box: box._clicked):
+            self.assertFalse(self.window.set_file(other))
+        self.assertEqual(panel.path.name, "one.c")
+        with mock.patch.object(QMessageBox, "exec", press("Save")), \
+                mock.patch.object(QMessageBox, "clickedButton", lambda box: box._clicked):
+            self.assertTrue(self.window.set_file(other))
+        self.assertIn("return 11", (self.dir / "one.c").read_text())
+        self.assertEqual(panel.path.name, "two.c")
+
+    def test_typing_indents_and_closes_brackets(self):
+        from PySide6.QtTest import QTest
+        self.source("type.c", "")
+        ed = self.window.editor_panel.editor
+        ed.setFocus()
+        QTest.keyClicks(ed, "int main(void) {")
+        QTest.keyClick(ed, Qt.Key.Key_Return)
+        QTest.keyClicks(ed, "return 0;")
+        text = ed.toPlainText()
+        self.assertIn("int main(void) {\n    return 0;\n}", text)    # } added, body indented
+        ed.selectAll()
+        ed.toggle_comment()
+        self.assertTrue(all(ln.startswith("// ") or not ln for ln in ed.toPlainText().splitlines()))
+
+    def test_run_on_save_runs_again(self):
+        self.source("again.c", '#include <stdio.h>\nint main(void){puts("v1");return 0;}\n')
+        self.window.checks["run_on_save"].setChecked(True)
+        try:
+            ed = self.window.editor_panel.editor
+            replace_text(ed, ed.toPlainText().replace("v1", "v2"))
+            self.window.save_file()
+            self.assertTrue(wait_until(lambda: "v2" in self.window.console.toPlainText()
+                                       and idle(self.window.tasks), 60))
+        finally:
+            self.window.checks["run_on_save"].setChecked(False)
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_assembly_mode_shows_source_lines(self):
+        self.source("asm.c", "int sq(int x) {\n    return x * x;\n}\nint main(void) { return sq(3) - 9; }\n")
+        self.window.opt.set_value("-O2")
+        try:
+            out = self.run_and_wait(mode="asm")
+        finally:
+            self.window.opt.set_value("-O0")
+        self.assertIn("; 2: return x * x;", out)
+        self.assertIn("instructions at -O2", out)
+        self.assertNotIn(".cfi", out)
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_vectorisation_report_names_the_loops(self):
+        self.source("vec.cpp", "void axpy(float* __restrict__ y, const float* __restrict__ x, float a, int n) {\n"
+                               "    for (int i = 0; i < n; ++i) y[i] += a * x[i];\n}\n"
+                               "int find(const int* a, int n) {\n"
+                               "    for (int i = 0; i < n; ++i) if (a[i] == 7) return i;\n    return -1;\n}\n"
+                               "int main() { return 0; }\n")
+        out = self.run_and_wait(mode="vec")
+        self.assertIn("vec.cpp:2: ✓ vectorised", out)
+        self.assertIn("vec.cpp:5: ✗ not vectorised", out)
+        self.assertIn("1 of 2 loops vectorised", out)
+
+
+    # ------------------------------------------------------ 1.5.0 (judge)
+    JUDGE = ('#include <stdio.h>\nint main(void){int n;if(scanf("%d",&n)!=1)return 2;'
+             'if(n<0){for(;;){}}if(n==0)return 3;printf("%d\\n",2*n);return 0;}\n')
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_test_all_gives_each_sample_a_verdict(self):
+        self.source("judge.c", self.JUDGE)
+        for name, text in (("judge.in", "21"), ("judge.out", "42"), ("judge.2.in", "5"), ("judge.2.out", "11"),
+                           ("judge.3.in", "-1"), ("judge.3.out", "0"), ("judge.4.in", "0"), ("judge.4.out", "0"),
+                           ("tests/1.in", "4"), ("tests/1.out", "8")):
+            (self.dir / name).parent.mkdir(exist_ok=True)
+            (self.dir / name).write_text(text + "\n")
+        self.set_mode("tests")
+        self.window.limit_box.setValue(1)
+        try:
+            out = self.run_and_wait()
+        finally:
+            self.window.limit_box.setValue(0)
+        self.assertIn("on 5 samples", out)
+        self.assertRegex(out, r"✓  1  sample\s+Accepted")
+        self.assertRegex(out, r"✗  2  2\s+Wrong answer")
+        self.assertIn("line 1 differs: expected '11', got '10'", out)
+        self.assertRegex(out, r"✗  3  3\s+Time limit exceeded")
+        self.assertRegex(out, r"✗  4  4\s+Runtime error")
+        self.assertRegex(out, r"✓  5  tests/1\s+Accepted")
+        self.assertIn("2 of 5 tests passed", out)
+        self.assertIn("2 of 5", self.window.status_label.text())
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_test_all_without_samples_says_how_to_add_them(self):
+        self.source("lonely.c", "int main(void){return 0;}\n")
+        self.set_mode("tests")
+        out = self.run_and_wait()
+        self.assertIn("no samples found", out)
+        self.assertIn("lonely.2.in", out)
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_time_limit_stops_an_endless_loop(self):
+        self.source("loop.c", "int main(void){for(;;){}}\n")
+        self.window.limit_box.setValue(1)
+        try:
+            start = time.perf_counter()
+            out = self.run_and_wait(timeout=60)
+        finally:
+            self.window.limit_box.setValue(0)
+        self.assertIn("time limit exceeded: stopped after 1 s", out)
+        self.assertIn("hint: The program was still running", out)
+        self.assertLess(time.perf_counter() - start, 30)
+
+    @unittest.skipUnless(HAS_GCC and sys.platform != "win32", "GCC not installed")
+    def test_finished_run_shows_peak_memory(self):
+        self.source("mem.c", "#include <stdlib.h>\n#include <string.h>\n#include <stdio.h>\n"
+                             "int main(void){int n=40000000;char*p=malloc(n);memset(p,1,n);long s=0;"
+                             "for(int i=0;i<n;i+=4096)s+=p[i];printf(\"%ld\\n\",s);free(p);return 0;}\n")
+        out = self.run_and_wait()
+        self.assertRegex(out, r"peak memory (3\d|4\d)\.\d MB")
+
+    def _asan_works(self) -> bool:
+        if not toolchain.sanitizers_supported():
+            return False
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "a.c"
+            src.write_text("int main(void){return 0;}\n")
+            return subprocess.run(["gcc", "-fsanitize=address,undefined", str(src), "-o", str(Path(d) / "a")],
+                                  capture_output=True).returncode == 0
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_memory_checks_report_an_out_of_bounds_write(self):
+        if not self._asan_works():
+            self.skipTest("this GCC has no AddressSanitizer runtime")
+        self.source("oob.cpp", "#include <vector>\nint main(){std::vector<int> v(4);\nint* p = v.data();\n"
+                               "p[4] = 1;\nreturn 0;}\n")
+        self.window.checks["sanitize"].setChecked(True)
+        try:
+            self.assertIn("-fsanitize=address,undefined", self.window.preview.text())
+            out = self.run_and_wait()
+        finally:
+            self.window.checks["sanitize"].setChecked(False)
+        self.assertIn("heap-buffer-overflow", out)
+        self.assertIn("oob.cpp:4", out)
+        self.assertIn("hint: Out of bounds on the heap", out)
+
+    @unittest.skipUnless(HAS_GCC, "GCC not installed")
+    def test_compare_mode_times_each_level(self):
+        self.source("work.c", "#include <stdio.h>\nint main(void){volatile long s=0;for(long i=0;i<3000000;i++)s+=i%7;"
+                              "printf(\"%ld\\n\",(long)s);return 0;}\n")
+        self.set_mode("compare")
+        self.window.runs_box.setValue(2)
+        out = self.run_and_wait(timeout=180)
+        self.assertIn("speed-up", out)
+        for level in ("-O0", "-O2", "-O3"):
+            self.assertIn(f"── {level}", out)
+            self.assertTrue(toolchain.compare_path(self.dir / "work.c", level).exists())
+        self.assertIn("✓ Fastest:", out)
+
+    def test_find_and_replace(self):
+        self.source("names.c", "int foo = 1;\nint food = foo + foo;\n")
+        panel = self.window.editor_panel
+        panel.show_replace()
+        self.assertTrue(panel.replace_row.isVisibleTo(self.window))
+        panel.find_field.setText("foo")
+        self.assertEqual(panel.find_count.text(), "4 found")
+        panel.b_word.setChecked(True)
+        self.assertEqual(panel.find_count.text(), "3 found")             # not "food"
+        panel.replace_field.setText("bar")
+        self.assertEqual(panel.replace_all(), 3)
+        self.assertEqual(panel.editor.toPlainText(), "int bar = 1;\nint food = bar + bar;\n")
+        panel.editor.undo()                                              # one step undoes all of it
+        self.assertEqual(panel.editor.toPlainText(), "int foo = 1;\nint food = foo + foo;\n")
+        self.assertTrue(panel.replace_one())
+        self.assertEqual(panel.editor.toPlainText().count("bar"), 1)
+        panel.b_word.setChecked(False)
+        panel.hide_find()
+
+    def test_autocomplete_suggests_and_tab_accepts(self):
+        from PySide6.QtTest import QTest
+        self.source("auto.cpp", "#include <vector>\nint counter_value = 0;\n")
+        ed = self.window.editor_panel.editor
+        ed.setFocus()
+        cur = ed.textCursor()
+        cur.movePosition(cur.MoveOperation.End)
+        ed.setTextCursor(cur)
+        QTest.keyClicks(ed, "int x = coun")
+        self.assertTrue(ed.completer().popup().isVisible())
+        self.assertIn("counter_value", [ed.completer().completionModel().index(i, 0).data()
+                                        for i in range(ed.completer().completionCount())])
+        QTest.keyClick(ed, Qt.Key.Key_Tab)
+        self.assertTrue(ed.toPlainText().endswith("int x = counter_value"))
+        self.assertFalse(ed.completer().popup().isVisible())
+        QTest.keyClicks(ed, "; // coun")                                # not inside a comment
+        self.assertFalse(ed.completer().popup().isVisible())
+        self.window.checks["autocomplete"].setChecked(False)
+        try:
+            QTest.keyClick(ed, Qt.Key.Key_Return)
+            QTest.keyClicks(ed, "coun")
+            self.assertFalse(ed.completer().popup().isVisible())
+            QTest.keyClick(ed, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier)
+            self.assertTrue(ed.completer().popup().isVisible())         # Ctrl+Space still asks
+            QTest.keyClick(ed, Qt.Key.Key_Escape)
+        finally:
+            self.window.checks["autocomplete"].setChecked(True)
+
+    def test_status_line_follows_the_cursor(self):
+        self.source("pos.c", "int a;\nint bb;\n")
+        panel = self.window.editor_panel
+        panel.editor.go_to(2, 3)
+        self.assertIn("Ln 2, Col 3", panel.status_line.text())
+        self.assertIn("LF", panel.status_line.text())
+        self.assertIn("C", panel.status_line.text())
+
+    def test_switch_rows_toggle_and_build_hud(self):
+        from PySide6.QtTest import QTest
+        row = self.window.switch_rows["werror"]
+        before = row.box.isChecked()
+        QTest.mouseClick(row.label, Qt.MouseButton.LeftButton)
+        self.assertNotEqual(row.box.isChecked(), before)
+        row.box.setChecked(before)
+        mem = self.window.switch_rows["sanitize"]
+        self.assertEqual(mem.box.isEnabled(), toolchain.sanitizers_supported())
+        if HAS_GCC:
+            self.source("ok.c", "int main(void){return 0;}\n")
+            self.window.build()
+            self.assertTrue(wait_until(lambda: idle(self.window.tasks), 60))
+            self.assertTrue(self.window.hud.isVisible())
+            self.assertIn("Build Succeeded", self.window.hud.text.text())
+            self.assertEqual(self.window.activity.file.text(), "ok.c")
+
+    def test_parameter_hints_follow_the_call(self):
+        from PySide6.QtTest import QTest
+        self.source("hints.c", "#include <stdio.h>\nint area(int width, int height) { return width * height; }\n"
+                               "int main(void) {\n    \n}\n")
+        ed = self.window.editor_panel.editor
+        hint = ed.sig_help
+        ed.setFocus()
+        ed.go_to(4, 5)
+        QTest.keyClicks(ed, 'printf("%d", ')
+        self.assertTrue(hint.isVisible())
+        self.assertEqual(hint.signature.name, "printf")
+        self.assertEqual(hint.active, 1)                                 # the "..." of printf
+        line = ed.cursorRect().translated(ed.viewport().pos())
+        self.assertTrue(hint.geometry().bottom() < line.top() or hint.geometry().top() > line.bottom())  # never on it
+        QTest.keyClicks(ed, "area(3")
+        self.assertEqual((hint.signature.name, hint.active), ("area", 0))
+        self.assertIn("line 2", hint.doc.text())
+        QTest.keyClicks(ed, ", ")
+        self.assertEqual(hint.active, 1)
+        QTest.keyClicks(ed, "4))")
+        self.assertFalse(hint.isVisible())
+        QTest.keyClicks(ed, ";")
+        self.window.checks["param_hints"].setChecked(False)
+        try:
+            QTest.keyClick(ed, Qt.Key.Key_Return)
+            QTest.keyClicks(ed, "area(")
+            self.assertFalse(hint.isVisible())
+            QTest.keyClick(ed, Qt.Key.Key_Space, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            self.assertTrue(hint.isVisible())                            # Ctrl+Shift+Space still asks
+            QTest.keyClick(ed, Qt.Key.Key_Escape)
+            self.assertFalse(hint.isVisible())
+        finally:
+            self.window.checks["param_hints"].setChecked(True)
+
+    def test_go_to_function_lists_the_files_functions(self):
+        self.source("funcs.cpp", "int helper(int x) {\n    return x;\n}\n\ndouble mean(const int *a, int n) {\n"
+                                 "    return 0;\n}\nint main() { return helper(1); }\n")
+        items = self.window._function_items()
+        self.assertEqual([i["title"] for i in items], ["helper(int x)", "mean(const int *a, int n)", "main()"])
+        items[1]["run"]()
+        self.assertEqual(self.window.editor_panel.editor.textCursor().blockNumber() + 1, 5)
+
+    def test_move_lines_and_word_marks(self):
+        from PySide6.QtTest import QTest
+        self.source("lines.c", "int a = 1;\nint b = a + a;\nint c;\n")
+        ed = self.window.editor_panel.editor
+        ed.setFocus()
+        ed.go_to(1, 5)
+        self.assertTrue(wait_until(lambda: ed.marked_words() == 3, 2))  # a, a, a: every use of "a"
+        QTest.keyClick(ed, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        self.assertEqual(ed.toPlainText(), "int b = a + a;\nint a = 1;\nint c;\n")
+        QTest.keyClick(ed, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(ed.toPlainText(), "int b = a + a;\nint a = 1;\nint a = 1;\nint c;\n")
+        self.assertEqual(ed.textCursor().blockNumber(), 2)              # on the copy
+        ed.undo()
+        ed.undo()
+        self.assertEqual(ed.toPlainText(), "int a = 1;\nint b = a + a;\nint c;\n")
+
+    def test_output_timer_sleeps_when_idle(self):
+        self.window.tasks.run("x", lambda: self.window.tasks.log("hello"))
+        self.assertTrue(wait_until(lambda: idle(self.window.tasks), 10))
+        wait_until(lambda: False, 0.2)
+        self.assertFalse(self.window.tasks._timer.isActive())
+        self.assertIn("hello", self.window.console.toPlainText())
+        self.window.tasks.log("from the UI thread")                       # wakes it up again
+        self.assertTrue(wait_until(lambda: "from the UI thread" in self.window.console.toPlainText(), 5))
+        wait_until(lambda: False, 0.2)
+        import threading
+        threading.Thread(target=lambda: self.window.tasks.log("from a thread")).start()   # queued wake-up
+        self.assertTrue(wait_until(lambda: "from a thread" in self.window.console.toPlainText(), 5))
+
+
+@unittest.skipUnless(HAS_QT, "PySide6 not installed")
+class ThemeTests(unittest.TestCase):
+    def test_fuzzy_score_prefers_prefixes(self):
+        from devkit import qt as ui
+        self.assertGreater(ui.fuzzy_score("mand", "mandelbrot.cpp"), ui.fuzzy_score("mand", "make a standalone"))
+        self.assertIsNone(ui.fuzzy_score("xyz", "main.c"))
+        self.assertEqual(ui.fuzzy_score("", "anything"), 0)
+
+    def test_switch_images_are_drawn(self):
+        app()
+        from devkit import qt as ui
+        ui.apply_theme(appearance="light", accent="purple")
+        folder = system.APP_DIR / "theme" / "light-purple"
+        for name in ("switch_on.png", "switch_off.png", "updown.png", "check.png"):
+            self.assertTrue((folder / name).exists(), name)
+        ui.apply_theme(appearance="dark", accent="blue")
+
+
+    def test_theme_switch_keeps_program_output_plain(self):
+        app()
+        from devkit import qt as ui
+        console = ui.Console()
+        console.write("error: from the compiler")
+        console.write_raw("error from the program\n")
+        ui.apply_theme(appearance="light")
+        doc = console.document()
+        first = doc.findBlockByNumber(0).begin().fragment().charFormat().foreground().color().name()
+        second = doc.findBlockByNumber(1).begin().fragment().charFormat().foreground().color().name()
+        self.assertEqual(first, QColor(ui.ERR).name())
+        self.assertEqual(second, QColor(ui.TEXT).name())
+        ui.apply_theme(appearance="dark")
+        del console
+        collect()
 
 
 if __name__ == "__main__":
