@@ -10,13 +10,75 @@
 A small Python app that sets up a complete **GCC** development environment for C and C++ on **Windows, macOS and Linux**, plus a launcher that compiles and runs a single file with the standard you choose.
 
 <p align="center">
-  <img src="docs/setup.png" alt="Setup app" width="49%">
-  <img src="docs/launcher.png" alt="Launcher" width="49%">
+  <img src="docs/launcher.png" alt="Launcher, dark appearance" width="49%">
+  <img src="docs/launcher-light.png" alt="Launcher, light appearance" width="49%">
 </p>
+<p align="center">
+  <img src="docs/setup.png" alt="Setup app" width="49%">
+  <img src="docs/palette.png" alt="Ctrl+K: search files and actions" width="40%">
+</p>
+
+**Documentation:** [User guide](docs/USER_GUIDE.md) (every feature, option and shortcut) ·
+[How it works](docs/ARCHITECTURE.md) (for contributors) · [Changelog](CHANGELOG.md)
+
+## New in 1.5.0 "Aqua"
+
+- **Test all samples**: one key runs every sample next to your file (`name.in` / `name.out`, `name.2.in`...,
+  or a `tests/` folder with `1.in` / `1.out`, as USACO gives them) and gives each a judge's verdict: *Accepted*,
+  *Wrong answer* (with the first line that differs), *Time limit exceeded* or *Runtime error*, with its time and
+  memory.
+- **Time limit and peak memory**: set a limit in seconds, and every run ends with the most memory it used, the
+  two numbers contest judges check.
+- **Memory checks** (Linux and macOS): AddressSanitizer and UBSan find out-of-bounds accesses, use after free,
+  leaks and overflows, stop at the guilty line, and a hint explains the report in plain English.
+- **Compare optimisation levels**: `-O0`, `-O2` and `-O3` built, timed and sized in one table.
+- **Find and replace** (`Ctrl+H`, with match case and whole words) and **autocomplete** (your own names first,
+  then the language and the standard library; `Tab` accepts, `Ctrl+Space` asks).
+- **A System Settings look**: options in rounded grouped lists with the switch on the right, Xcode's activity
+  view in the toolbar, a status line under the editor, and notices such as *Build Succeeded* that fade in and out.
+- **Faster**: the window no longer wakes the processor 30 times a second while idle, and typing compiler flags
+  in a big folder is six times faster.
+- **Parameter hints, as in VS Code**: type `printf(`, `std::sort(` or a call to one of your own functions and a
+  card above the cursor shows its parameters, the one you are typing highlighted, with a line saying what it does.
+  About 80 C and C++ library functions are described, and your own functions are read from the file as you type.
+- **An editor that helps like VS Code's**: matching brackets and every use of the name under the cursor are
+  highlighted, `Ctrl+R` lists the file's functions to jump to, and `Alt+Up` / `Alt+Down` move lines
+  (`Shift+Alt` copies them).
+- **A Mac-style interface**: Apple's system colours, rounded cards, segmented controls and switches like
+  System Settings, line icons in the spirit of SF Symbols, and a title bar that matches on Windows 10 and 11.
+- **Light, dark or automatic**, with **8 accent colours** (blue, purple, pink, red, orange, yellow, green,
+  graphite): click the ◐ button in either app. The choice is shared by the setup app and the launcher.
+- **Apple's font**: the interface uses **SF Pro** when it is installed (always on a Mac), and otherwise
+  **Inter**, the free font closest to it, which now ships with the app (SIL Open Font License).
+- **Ctrl+K: search everything**. One box finds any file of the open folder, a recent file, a run mode,
+  a C or C++ standard, an option or a theme, like Spotlight.
+- **Ctrl+N: New file from a template**: C or C++ program, competitive programming (fast I/O, with a
+  `.in` and a `.out` so *Check* mode works at once), a class, tests with `assert`, arrays and functions.
+- **Errors explained in plain English**. Under GCC's own messages, a *hint* line says what each problem
+  means and the usual fix (missing `;`, `cout` without `std::`, a header not found, `undefined reference`,
+  signed/unsigned comparisons, curly quotes pasted from the web...), and a crash gets its likely cause.
+  It can be turned off in *Compiler checks*.
+- **Bigger or smaller output text** with `Ctrl+=` and `Ctrl+-` (`Ctrl+0` resets), remembered.
+- **A code editor inside the launcher.** The file you choose opens above the output, with C and C++
+  colours in the style of Xcode, line numbers, auto-indent, brackets that close themselves, `Tab` and
+  `Shift+Tab` on a block, `Ctrl+/` to comment lines, `Ctrl+F` to find and `Ctrl+G` to go to a line.
+  **F5 saves for you** before it builds. VS Code is still one click away (*VS Code* opens it at your line).
+- **Errors in the code, not only in the log.** After a build, the lines GCC complained about get a red
+  (error) or orange (warning) wavy underline and a dot in the margin; hover for the message. A failed
+  build scrolls straight to the first error, and double-clicking any error in the output jumps there.
+- **The editor follows the disk.** Save in VS Code and the launcher shows the new text at once (it never
+  replaces unsaved work: it asks before leaving a file you changed).
+- **Run again on every save**: tick it, then each `Ctrl+S` (here or in VS Code) rebuilds and reruns.
+- **Show assembly**, a new run mode: your file compiled to assembly, cleaned of GCC's bookkeeping, with each
+  source line written above its instructions and C++ names made readable. Try it at `-O0`, then at `-O2`.
+- **Vectorisation report**, a new run mode: for every loop, whether GCC turned it into SIMD instructions
+  (4 or 8 numbers at a time) and, if not, why, in plain words.
+
+Full details in [CHANGELOG.md](CHANGELOG.md).
 
 ## Start
 
-For the version number, rely on the [latest GitHub release](https://github.com/yassinox12834/cdevkit/releases/latest). It is the reference; the badge above reads from it, and the files in this folder may be ahead of the last release. This README describes version **1.4.0**, and every version is listed in [CHANGELOG.md](CHANGELOG.md).
+For the version number, rely on the [latest GitHub release](https://github.com/yassinox12834/cdevkit/releases/latest). It is the reference; the badge above reads from it, and the files in this folder may be ahead of the last release. This README describes version **1.5.0**, and every version is listed in [CHANGELOG.md](CHANGELOG.md).
 
 You'll need:
 
@@ -92,23 +154,35 @@ A **Cancel** button under the pages stops whatever is running, and any command t
 
 ## The launcher
 
-Open a project folder or a single `.c` or `.cpp` file, pick C or C++ and the standard (C89 to C23, C++98 to C++26), choose warnings and optimisation, then press **F5**. The exact GCC command is shown above the output. Double-click an error to jump to that line in VS Code. Standards your GCC is too old for are hidden. Crashes are explained in words (access violation, stack overflow, missing DLL...).
+Open a project folder or a single `.c` or `.cpp` file, pick C or C++ and the standard (C89 to C23, C++98 to C++26), choose warnings and optimisation, then press **F5**. The file opens in the built-in editor, and **F5** saves it before building. The exact GCC command is shown above the output. Lines with errors and warnings are underlined in the editor, and double-clicking an error in the output jumps to it (to VS Code for a file the editor cannot show). Standards your GCC is too old for are hidden. Crashes are explained in words (access violation, stack overflow, missing DLL...).
 
 **Open folder...** shows the folder in an explorer on the left, like VS Code's: C, C++ and header files each have their own icon, and a **green dot** marks every file that defines `main()`, the ones **F5** can build and run. Click a file to make it the current one, double-click it to open it in VS Code, right-click for Run, **Run as** (any of the run modes below), Build and Show in file manager. Opening a folder picks its first runnable file, so **F5** works straight away. `build/`, hidden folders and empty folders are left out; tick **Show other files** to see everything else. The tree follows the disk: new, renamed and deleted files show up by themselves, and a `main()` you add in VS Code gets its dot when you come back to the launcher. The folder is remembered, and `launcher_app.py <folder>` opens one directly.
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+K` (or `Ctrl+P`) | Search files, recent files, run modes, standards, options and themes |
+| `Ctrl+N` | New file from a template, in the open folder |
 | `Ctrl+O` | Open a file |
 | `Ctrl+Shift+O` | Open a folder |
 | `Ctrl+B` | Build only |
 | `F5` | Do what the run mode says (rebuilds first if a source, an included header, an option or the compiler changed) |
 | `Shift+F5` | Stop the running program or the build |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Bigger, smaller, normal output text |
+| `Ctrl+S` | Save the file in the editor (and run again, if *Run again on every save* is on) |
+| `Ctrl+F` / `Ctrl+G` | Find in the file / go to a line |
+| `Ctrl+H` (Mac: `Option+Cmd+F`) | Find and replace (match case, whole words, replace all) |
+| `Ctrl+Space` | Suggestions for the name being typed (they also appear by themselves after three letters) |
+| `Ctrl+Shift+Space` | Parameter hints for the call around the cursor (they also appear by themselves after `(`) |
+| `Ctrl+R` | Go to a function of the file |
+| `Alt+Up` / `Alt+Down` | Move the line or the selected lines (with `Shift`: copy them) |
+| `Ctrl+/` | Comment or uncomment the selected lines |
+| `Tab` / `Shift+Tab` | Indent / unindent the selected lines (4 spaces) |
 
 The executable goes into a `build/` folder next to your source file, with a small `<name>.stamp.json` that records the command, the GCC version and the headers your code includes. That is how **F5** knows when to rebuild: changing `-O0` to `-O2`, a header in an `-Iinclude` folder or the compiler all trigger a new build, not only editing the `.c` or `.cpp` file.
 
 ### Run modes
 
-**What F5 does** in the *Run* section picks one of seven modes. The big button at the top takes the mode's name (*Run*, *Make exe*, *Check*...), and the right-click menu of the explorer has them all under **Run as**.
+**What F5 does** in the *Run* section picks one of eleven modes. The big button at the top takes the mode's name (*Run*, *Make exe*, *Check*...), and the right-click menu of the explorer has them all under **Run as**.
 
 | Mode | What it does | Output goes to |
 |---|---|---|
@@ -116,9 +190,17 @@ The executable goes into a `build/` folder next to your source file, with a smal
 | **Run in a terminal** | Runs in its own terminal window: for programs that ask for input as they go (`scanf`, `std::cin`). | `build/<name>` |
 | **Make a standalone executable** | Builds an optimised (`-O2`), stripped (`-s`), statically linked executable and does not run it. It works on another computer with the same system, without GCC. **Show executable** opens its folder. | `dist/<name>` (`.exe` on Windows) |
 | **Make a standalone executable and run it** | The same, then starts it in a terminal with your normal environment, without GCC's folders on PATH, the way someone double-clicking it would. If it runs there, it really is standalone. | `dist/<name>` |
+| **Test all samples** | Runs every sample next to the file (`<name>.in` + `<name>.out`, `<name>.2.in` + `<name>.2.out`..., a `tests/` or `samples/` folder of `1.in` + `1.out`...) and gives each a verdict: *Accepted*, *Wrong answer*, *Time limit exceeded*, *Runtime error*, with its time and memory. See the [user guide](docs/USER_GUIDE.md#7-testing-against-samples) for every layout. | `build/<name>` |
 | **Check against expected output** | Runs with the **Input** box (or `<name>.in` next to the file) and compares what it prints with the **Expected output** box (or `<name>.out` / `<name>.ans`), like an online judge. Says *Accepted*, or the first line that differs. Spaces at line ends and blank lines at the end are ignored, nothing else. | `build/<name>` |
 | **Benchmark** | Runs the program 2 to 1000 times with its output hidden, then shows the fastest, median, mean and slowest run. Choose `-O2` first: it warns if you measure a `-O0` build. | `build/<name>` |
+| **Compare optimisation levels** | Builds at `-O0`, `-O2` and `-O3`, runs each several times with the Input box, and prints median and fastest time, speed-up and size. | `build/<name>-O0`, `-O2`, `-O3` |
 | **Debug in a terminal** | Builds a `-O0 -g` copy and opens it in GDB (LLDB on macOS) in a terminal. GDB comes with the Classic pack. | `build/<name>-debug` |
+| **Show assembly** | Compiles the file to assembly (Intel syntax on x86) with your options, and shows it cleaned: no directives, the source line above its instructions, C++ names demangled. Nothing runs. Compare `-O0` and `-O2`. | `build/<name>.s` |
+| **Vectorisation report** | Compiles with `-O3` (or `-Ofast` if chosen) and GCC's `-fopt-info-vec` report, then lists each loop: vectorised (with the vector width) or not, with the reason in plain words. Nothing runs. | nothing kept |
+
+**Time limit** (in *Run*) stops a program after that many seconds (*Run here*, *Check*, *Test all*). After each
+run the output shows its **peak memory**; on Linux and macOS it is measured by a tiny helper compiled from
+`devkit/runner.c` the first time, because measuring from the launcher would count the launcher's own memory.
 
 Every mode keeps its own executable and its own rebuild record, so switching between *Run here* and *Make a standalone executable* does not rebuild each time. `dist/` is left out of the explorer, like `build/`.
 
@@ -143,7 +225,7 @@ A program that prints a lot does not slow the window down: if output arrives fas
 | Linux: no password dialog appears | Your desktop has no `pkexec`; the app opens a terminal with `sudo` instead. |
 | MSYS2 is not in `C:\msys64` | Set the environment variable `CDEVKIT_MSYS_ROOT` to its folder. |
 
-AddressSanitizer is not supported by MinGW GCC on Windows. The launcher's **Stop on undefined behaviour** option uses UBSan in trap mode, which works on every system.
+**Memory checks** (AddressSanitizer + UBSan) work on Linux and macOS. MinGW GCC on Windows has no sanitizer runtime, so the switch is greyed out there: use **Stop on undefined behaviour**, which uses UBSan in trap mode and works on every system. On Linux, if a build with Memory checks says `cannot find -lasan`, install your distribution's `libasan` package.
 
 ## Working on the code
 
@@ -155,7 +237,7 @@ python -m venv .venv
 .venv/bin/python setup_app.py                    # or launcher_app.py
 ```
 
-Run the tests (125 of them, including GUI tests drawn off screen, so no window opens):
+Run the tests (189 of them, including GUI tests drawn off screen, so no window opens):
 
 ```
 QT_QPA_PLATFORM=offscreen python -m unittest discover tests     # PowerShell: $env:QT_QPA_PLATFORM="offscreen"
@@ -176,14 +258,25 @@ _common.bat / .sh     Shared by the start files: finds or downloads Python, inst
 devkit/
   packs.py            The packs, with per-system package names. Edit this to add tools.
   installer.py        Detects and installs (winget, MSYS2, Homebrew, apt, dnf, pacman, VS Code)
-  toolchain.py        Finds GCC, builds the command line, the run modes and the output check
+  toolchain.py        Finds GCC, builds the command line, the run modes, samples, verdicts, the comparison
+  runner.c            devkit-run: starts a program and records its peak memory (Linux, macOS)
   project.py          Scans a folder for the launcher's explorer and finds the files with main()
   project_template.py The "New project" CMake template
   vscode_settings.py  Safe merge into VS Code's settings.json
   configure.py        Git and GitHub actions
   system.py           PATH, processes, terminals, finding tools
-  qt.py               Qt (PySide6) theme, shared widgets and background task runner
+  qt.py               Qt (PySide6) theme (light/dark, accents, fonts, icons), shared widgets,
+                      the Ctrl+K palette, the New file dialog and the background task runner
+  hints.py            Plain-English hints for GCC, linker and crash messages
+  editor.py           The launcher's code editor: colours, line numbers, error underlines, find and replace,
+                      autocomplete, parameter hints, matching brackets, moving lines, status line
+  signatures.py       Parameter hints: the file's own functions and a table of library functions
+  codetools.py        Editing helpers, GCC diagnostics, the assembly cleaner, the vectorisation report
+  templates.py        The New file (Ctrl+N) templates
+  fonts/              Inter (SIL Open Font License), used when SF Pro is not installed
 examples/             Test programs in C and C++, four of them draw .bmp images
+docs/USER_GUIDE.md    Everything the apps do: options, run modes, samples, memory, shortcuts
+docs/ARCHITECTURE.md  How the code works, and how to add a run mode, a hint or an option
 docs/install/         Install guides with plain commands, one per system
 CHANGELOG.md          What changed in each version
 docs/banner.svg       Banner source (banner.png is rendered from it)
@@ -200,4 +293,6 @@ Versions up to 1.1.0 used CustomTkinter, which redraws scrolling areas slowly en
 
 ## Licence
 
-MIT
+MIT. The bundled Inter font (`devkit/fonts/`) is © The Inter Project Authors, under the SIL Open Font
+License 1.1 (`devkit/fonts/OFL-LICENSE.txt`). SF Pro is Apple's and is never shipped: it is only used
+when it is already installed on your computer.

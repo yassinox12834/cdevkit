@@ -1,0 +1,358 @@
+# C/C++ DevKit user guide
+
+This guide covers everything the two apps do, for version **1.5.0**. For installing, see the
+[README](../README.md) and the guides in [docs/install/](install/). For how the code works inside, see
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+1. [The two apps](#1-the-two-apps)
+2. [The launcher at a glance](#2-the-launcher-at-a-glance)
+3. [Files and folders](#3-files-and-folders)
+4. [The editor](#4-the-editor)
+5. [Options](#5-options)
+6. [Run modes](#6-run-modes)
+7. [Testing against samples](#7-testing-against-samples)
+8. [Time limit and memory](#8-time-limit-and-memory)
+9. [Memory checks](#9-memory-checks)
+10. [Reading errors](#10-reading-errors)
+11. [Appearance](#11-appearance)
+12. [Keyboard shortcuts](#12-keyboard-shortcuts)
+13. [Where things are stored](#13-where-things-are-stored)
+14. [Troubleshooting](#14-troubleshooting)
+
+---
+
+## 1. The two apps
+
+| App | Start it with | What it is for |
+|---|---|---|
+| **Setup** | `setup.bat` (Windows), `setup.command` (macOS), `./setup.sh` (Linux) | Installs GCC, GDB, CMake, Git, VS Code and its extensions, sets up PATH, checks that everything works. Run it once. |
+| **Launcher** | `launcher.bat`, `launcher.command`, `./launcher.sh`, or the **Open code launcher** button of the setup app | Writes, builds, runs and tests C and C++ programs. This is the app you use every day. |
+
+Both share the same look and the same appearance settings.
+
+## 2. The launcher at a glance
+
+![The launcher](launcher.png)
+
+From left to right:
+
+- **Explorer** (only when a folder is open): the folder's files, with a green dot on the ones that define `main()`.
+- **Options**: what to compile and how, grouped like System Settings on a Mac.
+- **Editor** (top right): the current file, with colours, line numbers and error underlines.
+- **Command**: the exact GCC command F5 will run.
+- **Output**: what GCC and your program print.
+
+The **toolbar** holds, in the middle, the **activity view**: the current file, what is happening
+(*Compiling...*, *Finished in 2 ms*, *All 3 tests passed*) and a thin progress bar. On the right: appearance (◐),
+search (magnifier), **New**, **Build**, the **Run** button (its name follows the run mode: *Run*, *Test all*,
+*Compare*...) and **Stop** (■).
+
+When something important finishes (a build with Ctrl+B, a verdict, a test run), a short notice fades in at the
+bottom of the window: *Build Succeeded*, *Wrong Answer*, *All 3 Tests Passed*.
+
+## 3. Files and folders
+
+| To | Do |
+|---|---|
+| Open one file | **Open...** in *Source file*, or `Ctrl+O` |
+| Open a project folder | **Folder...**, or `Ctrl+Shift+O`. The explorer appears on the left. |
+| Reopen a recent file | **Recent** |
+| Create a file | **New** or `Ctrl+N`, then pick a template (C or C++ program, competitive programming with `.in` / `.out` samples, a class, tests with `assert`...) |
+| Find any file or action | `Ctrl+K` (also `Ctrl+P`): type a few letters of a file name, a run mode, a standard, an option |
+| Edit in VS Code | **VS Code** in *Source file* or in the editor's title bar (opens at the cursor's line) |
+
+In the explorer, click a file to make it the current one, double-click to open it in VS Code, right-click for
+*Run*, *Run as* (any run mode), *Build* and *Show in file manager*. `build/`, `dist/`, hidden and empty folders
+are left out; **Show other files** shows everything else, such as `.in` and `.out` samples. The tree follows the
+disk: files created, renamed or deleted elsewhere appear by themselves.
+
+## 4. The editor
+
+The editor is meant for quick changes: fix a line, press F5. VS Code stays one click away for big projects.
+
+- **Saving.** `Ctrl+S` saves; **F5 and Ctrl+B save for you first**. A dot and *unsaved* appear next to the
+  file name while there are changes. Switching files or closing the window asks *Save / Don't save / Cancel*.
+- **Following the disk.** When VS Code (or anything else) saves the file, the editor reloads it and keeps your
+  place. It never throws away unsaved changes: it tells you the disk changed instead.
+- **Typing help.** `Enter` keeps the indentation and adds a level after `{`; `}` steps back; brackets close
+  themselves and are typed over; `Tab` / `Shift+Tab` indent a selection by 4 spaces; `Ctrl+/` comments or
+  uncomments lines.
+- **Suggestions (autocomplete).** After three letters of a name, a list offers the names of your file first,
+  then C or C++ keywords and common library names (`push_back`, `printf`, `unordered_map`...). `Tab` or `Enter`
+  accepts, `Esc` closes, the arrows move. `Ctrl+Space` asks for the list at any time. Nothing is suggested inside
+  a `//` comment or a string. Turn it off with **Suggest names while typing** (*Editor* group).
+- **Parameter hints.** Type the `(` of a call and a card appears just above the cursor (below it on the first
+  lines) with the function's parameters, as in VS Code:
+
+  ```
+  int printf(const char *format, ...)
+  Print formatted text: %d int, %ld long, %f double, %s string, %c char.
+  ```
+
+  The parameter you are typing is in bold and the accent colour; each `,` moves to the next one. Inside a nested
+  call (`gcd(1, add(2, |`) it shows the inner function, and back outside it the outer one. For a function with
+  several forms it picks the one that fits (`std::sort(first, last)` or `std::sort(first, last, comp)`) and says
+  *1 of 2*. It knows about 80 library functions (stdio, stdlib, string, math, `<algorithm>`, `<numeric>`, and
+  container members such as `push_back`, `substr`, `at`) and every function defined or declared in your file,
+  with *defined on line 12*. It goes away after the closing `)` or with `Esc`; `Ctrl+Shift+Space` shows it on
+  demand. Turn it off with **Show parameter hints** (*Editor* group).
+- **Highlights.** With the cursor next to a bracket, it and its partner are highlighted (brackets inside strings
+  and comments do not count). With the cursor on a name, every other use of that name is lightly highlighted.
+- **Go to function.** `Ctrl+R` lists the functions of the file with their parameters and line; type a few letters
+  and press `Enter` to jump there.
+- **Moving lines.** `Alt+Up` / `Alt+Down` move the current line, or the selected lines, up or down;
+  `Shift+Alt+Up` / `Shift+Alt+Down` copy them above or below. One `Ctrl+Z` undoes it.
+- **Find and replace.** `Ctrl+F` finds (`Enter` next, `Shift+Enter` previous), `Ctrl+H` (on a Mac
+  `Option+Cmd+F`) opens Replace as well. **Aa** matches the case, **W** matches whole words only, the counter says
+  how many matches there are. **Replace** replaces the selected match and goes to the next one, **All** replaces
+  every match at once: one `Ctrl+Z` undoes all of it.
+- **Go to line.** `Ctrl+G`.
+- **Status line.** Under the text: line and column, how many characters are selected, the language, the line
+  endings (LF or CRLF, kept when saving), indentation and encoding.
+- **Errors in the text.** After a build, lines GCC complained about get a red (error) or orange (warning) wavy
+  underline and a dot in the margin; hover for the message. Editing the text removes them until the next build.
+
+Files over 3 MB open in VS Code instead.
+
+## 5. Options
+
+Every option is remembered. The **Command** box shows its effect at once.
+
+### Language
+
+| Row | Meaning |
+|---|---|
+| **Language** | C or C++. Chosen for you from the file's extension. |
+| **Standard** | C89 to C23, C++98 to C++26. Standards your GCC is too old for are hidden. |
+| **Optimisation** | `-O0` (no optimisation, best for debugging), `-Og` (light, debug-friendly), `-O2` (fast), `-O3` (fastest, sometimes bigger). |
+
+### Compiler checks
+
+| Switch | Flag | Why |
+|---|---|---|
+| **Warnings** | `-Wall -Wextra -Wpedantic` | Catches many bugs before they run. Keep it on. |
+| **Treat warnings as errors** | `-Werror` | Forces a clean build. |
+| **Debug information** | `-g` | Lets the debugger and the sanitizers show line numbers. |
+| **Memory checks** | `-fsanitize=address,undefined` | See [section 9](#9-memory-checks). Linux and macOS. |
+| **Stop on undefined behaviour** | `-fsanitize=undefined -fsanitize-undefined-trap-on-error` | Overflow and bad shifts stop the program. Works everywhere, Windows included; gives no report, only a stop. |
+| **GNU extensions** | `-std=gnu17` instead of `-std=c17` | GCC's own additions to the language. |
+| **Explain errors in plain English** | (none) | Adds `hint:` lines under errors and crashes. |
+
+### Build
+
+| Row | Meaning |
+|---|---|
+| **Compile every file in the folder** | All `.c` (or all `.cpp`) files of the folder are compiled together: for programs split into several files. |
+| **Static link** | The executable runs on another computer without GCC (Windows and Linux). |
+| **Extra flags** | Anything else for GCC: `-DDEBUG`, `-Iinclude`, `-lm`... |
+
+### Run
+
+| Row | Shown for | Meaning |
+|---|---|---|
+| **What F5 does** | always | The run mode, see [section 6](#6-run-modes). |
+| **Run again on every save** | always | Each save (here or in VS Code) presses F5 for you. |
+| **Time limit** | Run here, Check, Test all | Stops the program after this many seconds. *None* means no limit. |
+| **Number of runs** | Benchmark, Compare | How many times to run each build. |
+| **Arguments** | modes that run the program | Passed to `main(argc, argv)`. |
+| **Input** | Run here, Check, Benchmark, Compare | Sent to the program's standard input (`scanf`, `std::cin`). |
+| **Expected output** | Check | What the program should print. |
+
+### Editor
+
+| Switch | Meaning |
+|---|---|
+| **Suggest names while typing** | The autocomplete list of [section 4](#4-the-editor). |
+| **Show parameter hints** | The card above the cursor while you type a call ([section 4](#4-the-editor)). |
+
+## 6. Run modes
+
+**What F5 does** picks one of eleven modes. Every mode builds first if anything changed (a source file, an
+included header, an option, the compiler), and keeps its own executable, so switching modes does not rebuild
+every time.
+
+| Mode | What it does | Executable |
+|---|---|---|
+| **Run here** | Runs in the Output panel with the Input box as stdin. Shows the time, the exit code and the **peak memory**. | `build/<name>` |
+| **Run in a terminal** | Runs in its own terminal window, for programs that ask questions as they go. | `build/<name>` |
+| **Make a standalone executable** | An optimised, stripped, statically linked executable in `dist/`, not run. **Show** opens its folder. | `dist/<name>` |
+| **Make a standalone executable and run it** | The same, then runs it outside the DevKit's environment, the way someone double-clicking it would. | `dist/<name>` |
+| **Test all samples** | Runs every sample next to the file and gives each a verdict. See [section 7](#7-testing-against-samples). | `build/<name>` |
+| **Check against expected output** | Runs once and compares with the Expected output box (or `<name>.out`). | `build/<name>` |
+| **Benchmark** | Runs 2 to 1000 times with the output hidden; fastest, median, mean and slowest time. Choose `-O2` first. | `build/<name>` |
+| **Compare optimisation levels** | Builds at `-O0`, `-O2` and `-O3`, runs each *Number of runs* times, and prints one table. | `build/<name>-O0`, `-O2`, `-O3` |
+| **Debug in a terminal** | Opens a `-O0 -g` build in GDB (LLDB on macOS). | `build/<name>-debug` |
+| **Show assembly** | The file compiled to assembly, each source line above its instructions. Nothing runs. | `build/<name>.s` |
+| **Vectorisation report** | Which loops GCC turned into SIMD instructions, and why not for the others. Nothing runs. | none |
+
+**Compare optimisation levels**, in detail. It leaves *Memory checks* and *Stop on undefined behaviour* out of the
+three builds, because they slow each level down by a different amount. The table reads:
+
+```
+level       median    fastest   speed-up       size
+-O0         869 ms     853 ms       1.0x   145.1 KB
+-O2         165 ms     162 ms       5.3x   165.7 KB
+-O3         200 ms     190 ms       4.4x   165.5 KB
+✓ Fastest: -O2, 5.3x the speed of -O0
+```
+
+*speed-up* is the median time at `-O0` divided by the median time at that level: 869 / 165 ≈ 5.3. When every
+run takes under 5 ms, the times are mostly the cost of starting a program, and the launcher says so: give it a
+bigger input.
+
+## 7. Testing against samples
+
+**Test all samples** works like an online judge (Codeforces, USACO, Prologin, France-IOI). It looks for samples
+in these places, all at once:
+
+| Layout | Example for `sum.cpp` | Shown as |
+|---|---|---|
+| One sample next to the file | `sum.in` + `sum.out` (or `sum.ans`) | `sample` |
+| Numbered samples next to the file | `sum.2.in` + `sum.2.out`, `sum-3.in` + `sum-3.out`, `sum_4.in` + `sum_4.ans` | `2`, `3`, `4` |
+| A samples folder next to the file | `tests/1.in` + `tests/1.out` (also `samples/`, `test/`, `sample/`, `data/`) | `tests/1` |
+| A folder named after the program | `sum/1.in` + `sum/1.out` | `sum/1` |
+| A shared folder for several programs | `tests/sum-1.in` + `tests/sum-1.out` | `tests/sum-1` |
+
+The expected output may end in `.out`, `.ans`, `.a`, `.answer` or `.expected`. An expected file with no input
+(`sum.out` alone) runs with an empty stdin. Numbers sort naturally: 2 comes before 10.
+
+Each test gets one of four verdicts:
+
+| Verdict | Means |
+|---|---|
+| **Accepted** | Same output. Like most judges, spaces at line ends, blank lines at the end and Windows line endings are ignored; nothing else is. |
+| **Wrong answer** | The first difference is shown: `line 1 differs: expected '11', got '10'`. |
+| **Time limit exceeded** | Still running at the time limit (10 s per test if you set none). |
+| **Runtime error** | The program crashed or returned something other than 0. Its last lines of output are shown. |
+
+The summary says `✓ All 3 tests passed` or `error: 2 of 5 tests passed`, the slowest time, and **Stop** ends a
+long run between two tests.
+
+The **New file** template *Competitive programming* creates `<name>.in` and `<name>.out` for you, and
+`examples/cpp/08_max_subarray.cpp` comes with three samples to try.
+
+## 8. Time limit and memory
+
+**Time limit** (in *Run*) stops a program that runs too long: an infinite loop, a `scanf` waiting for input that
+never comes, an algorithm too slow for its input. The output then says
+`error: time limit exceeded: stopped after 2 s` with a hint.
+
+After a run, the last line shows the **peak memory**: the most memory the program used at any moment, the figure
+judges compare with their memory limit.
+
+```
+✓ Finished in 0.012 s, exit code 0  ·  peak memory 3.4 MB
+```
+
+How it is measured:
+
+- **Windows**: the process's *peak working set*, read from Windows after the program ends.
+- **Linux and macOS**: the program is started through a tiny helper, `devkit-run`, compiled from
+  `devkit/runner.c` with your GCC the first time it is needed (it lives in `~/.cdevkit/bin`). Measuring directly
+  from the launcher would include the launcher's own memory, because on these systems a new program starts as a
+  copy of the process that launched it. If the helper cannot be built, the run simply shows no memory figure.
+
+A program that only uses a little memory still shows a few megabytes: that is the C or C++ runtime itself.
+
+## 9. Memory checks
+
+**Memory checks** builds with AddressSanitizer and UndefinedBehaviorSanitizer. The program runs about twice as
+slowly, and the first memory error stops it with a report naming the line:
+
+```
+04_crash_demo.c:31:12: runtime error: store to null pointer of type 'volatile int'
+    #0 0x5645c6b1e866 in main 04_crash_demo.c:31
+hint: A null pointer is dereferenced: check the pointer before using it.
+```
+
+It finds:
+
+| Problem | Typical cause |
+|---|---|
+| heap-buffer-overflow | `v[v.size()]`, a loop running to `<= n`, `malloc(n)` instead of `malloc(n * sizeof(int))` |
+| stack-buffer-overflow | the same on a local array |
+| use-after-free | a pointer used after `delete` / `free`; a reference into a vector that grew |
+| double-free | `delete` twice on the same pointer |
+| memory leaks (Linux) | `new` / `malloc` never freed |
+| signed integer overflow | `int` too small for a sum or a product: use `long long` |
+| bad shifts, division by zero, null pointers | as named |
+
+Double-click the `file:line` of the report to jump there. A *hint* line under the report says what it means in
+plain words.
+
+Memory checks are not available on Windows: MinGW GCC ships no sanitizer runtime. There, use **Stop on undefined
+behaviour**, and *Debug in a terminal* to find the line.
+
+## 10. Reading errors
+
+Under GCC's own messages, a `hint:` line says what each problem means and the usual fix (about 40 common messages:
+missing `;`, `cout` without `std::`, a header not found, `undefined reference`, curly quotes pasted from the
+web...). A crash gets its likely cause (segmentation fault, stack overflow, division by zero, abort). Sanitizer
+reports and time-outs get their own hints. Double-click any `file:line` in the output to go there. Turn hints off
+with **Explain errors in plain English**.
+
+## 11. Appearance
+
+The ◐ button (in both apps) chooses:
+
+- **Automatic** (follows the system, and switches live), **Light** or **Dark**;
+- one of 8 **accent colours**: blue, purple, pink, red, orange, yellow, green, graphite;
+- the **font**: Apple's **SF Pro** when it is installed (always on a Mac), otherwise **Inter**, the free font
+  closest to it, which ships with the app. *System font* uses Segoe UI, Cantarell or Ubuntu instead.
+
+`Ctrl+=` and `Ctrl+-` make the output text bigger or smaller, `Ctrl+0` resets it.
+
+## 12. Keyboard shortcuts
+
+On a Mac, `Ctrl` is `Cmd`.
+
+| Shortcut | Action |
+|---|---|
+| `F5` | Do what the run mode says (saves and builds first) |
+| `Shift+F5` | Stop |
+| `Ctrl+B` | Build only |
+| `Ctrl+K` / `Ctrl+P` | Search files and actions |
+| `Ctrl+N` | New file from a template |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open a file / a folder |
+| `Ctrl+S` | Save |
+| `Ctrl+F` | Find |
+| `Ctrl+H` (Mac: `Option+Cmd+F`) | Find and replace |
+| `Ctrl+G` | Go to line |
+| `Ctrl+Space` | Show suggestions |
+| `Ctrl+Shift+Space` | Show parameter hints |
+| `Ctrl+R` | Go to a function of the file |
+| `Alt+Up` / `Alt+Down` | Move lines (with `Shift`: copy them) |
+| `Ctrl+/` | Comment or uncomment lines |
+| `Tab` / `Shift+Tab` | Indent / unindent the selection |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Output text size |
+
+## 13. Where things are stored
+
+| What | Where |
+|---|---|
+| Launcher settings (options, recent files, run mode, time limit) | `~/.cdevkit/launcher.json` |
+| Appearance, accent, font (both apps) | `~/.cdevkit/appearance.json` |
+| Drawn theme images (switches, chevrons) | `~/.cdevkit/theme/` |
+| The memory helper | `~/.cdevkit/bin/devkit-run-<hash>` |
+| Crash report, if an app ever crashes | `~/.cdevkit/crash.log` |
+| Executables | `build/` next to your file; standalone ones in `dist/` |
+| Rebuild records | `build/<name>.stamp.json` |
+
+`~` is your home folder (`C:\Users\<you>` on Windows). Deleting `~/.cdevkit` resets both apps.
+
+## 14. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| F5 does nothing | Something is still running (look at the activity view). Wait, or press Stop. |
+| The pill says *GCC not found* | Install the **Classic pack** in the setup app, then restart the launcher. |
+| No *peak memory* on Linux or macOS | The helper could not be built: check that GCC works (*Verify* in the setup app). |
+| *Memory checks* is greyed out | You are on Windows: MinGW has no sanitizers. Use *Stop on undefined behaviour*. |
+| Memory checks: `cannot find -lasan` | Your GCC lacks the sanitizer libraries. Linux: install `libasan` (Fedora: `libasan libubsan`). |
+| *Test all* says *no samples found* | Name them as in [section 7](#7-testing-against-samples); **Show other files** shows them in the explorer. |
+| Every test is *Time limit exceeded* | The program waits for input it never gets (wrong file name?), or is too slow: set a bigger limit or use `-O2`. |
+| Suggestions get in the way | Switch off **Suggest names while typing**; `Ctrl+Space` still works. |
+| No parameter hint for a function | It is not in the library table and not defined in this file (a function from another file or a header): only those two sources are read. |
+| `Alt+Up` does nothing on Linux | Some desktops take `Alt+arrow` for themselves; change that desktop shortcut. |
+
+More in the README's *Common problems*.
