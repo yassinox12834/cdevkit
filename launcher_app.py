@@ -2,8 +2,10 @@
 
 Run with launcher.bat (Windows), launcher.command (macOS), ./launcher.sh (Linux), or:
     python launcher_app.py [file or folder]
-Shortcuts: Ctrl+O open a file, Ctrl+Shift+O open a folder, Ctrl+B build, F5 run (rebuilds if needed),
-Shift+F5 stop.
+Shortcuts: Ctrl+O open a file, Ctrl+Shift+O open a folder, Ctrl+N new file from a template,
+Ctrl+K search files and actions, Ctrl+B build, F5 run (saves and rebuilds if needed), Shift+F5 stop,
+Ctrl+S save, Ctrl+F find, Ctrl+H replace, Ctrl+G go to line, Ctrl+R go to function, Ctrl+/ comment lines,
+Ctrl+Space suggestions, Ctrl+Shift+Space parameter hints, Alt+Up/Down move lines.
 """
 
 from __future__ import annotations
@@ -20,17 +22,21 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QFileSystemWatcher, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLineEdit, QMainWindow, QMenu, QPlainTextEdit, QProgressBar,
-    QScrollArea, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QScrollArea, QSplitter, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget,
 )
 
-from devkit import project, system, toolchain
+from devkit import codetools, hints, project, system, templates, toolchain
 from devkit import qt as ui
+from devkit.editor import EditorPanel
 
 FILE_FILTER = "C and C++ sources (*.c *.cpp *.cc *.cxx *.c++);;C sources (*.c);;C++ sources (*.cpp *.cc *.cxx *.c++);;All files (*)"
+# Ctrl+H on Windows and Linux; on macOS Qt turns Ctrl into Cmd, and Cmd+H hides the app, so Xcode's Option+Cmd+F.
+REPLACE_KEY = "Ctrl+Alt+F" if system.IS_MAC else "Ctrl+H"
 LANG_LABEL = {"c": "C", "cpp": "C++"}
 LABEL_LANG = {v: k for k, v in LANG_LABEL.items()}
 PATH_ROLE = Qt.ItemDataRole.UserRole
+IS_DIR_ROLE = Qt.ItemDataRole.UserRole + 1
 KIND_TIPS = {
     "c": "C source", "cpp": "C++ source", "header": "Header: included by sources, not run on its own",
     "other": "Not a C or C++ file",
@@ -121,6 +127,7 @@ class Explorer(QFrame):
         self._debounce.setInterval(300)
         self._debounce.timeout.connect(self.refresh)
         self._show_tree(False)
+        ui.theme_events.changed.connect(lambda: self._rebuild(self.scan) if self.scan else None)
 
     # ----------------------------------------------------------- folder
     def _show_tree(self, shown: bool) -> None:
@@ -250,6 +257,7 @@ class Explorer(QFrame):
                 item = QTreeWidgetItem(parent, [child.name])
                 item.setIcon(0, ui.file_icon(child.kind, child.runnable))
                 item.setData(0, PATH_ROLE, str(child.path))
+                item.setData(0, IS_DIR_ROLE, child.kind == "dir")   # the palette lists files without a stat
                 if child.kind == "dir":
                     item.setToolTip(0, str(child.path))
                     add(item, child)
@@ -350,6 +358,31 @@ class Plan:
         return self.file.parent
 
 
+class _Limit:
+    """A time limit for one run: kills the program (and its children) when it runs out.
+    `fired` says whether it did. A limit of 0 never fires."""
+
+    def __init__(self, proc: subprocess.Popen, seconds: float):
+        self.fired = False
+        self._proc = proc
+        self._timer = threading.Timer(seconds, self._expire) if seconds > 0 else None
+        if self._timer:
+            self._timer.daemon = True
+
+    def start(self) -> None:
+        if self._timer:
+            self._timer.start()
+
+    def _expire(self) -> None:
+        if self._proc.poll() is None:
+            self.fired = True
+            system.kill_tree(self._proc)
+
+    def cancel(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+
+
 class LauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -365,6 +398,7 @@ class LauncherWindow(QMainWindow):
         s = self.settings
         self.std_by_lang: dict[str, str] = dict(toolchain.DEFAULT_STANDARD, **s.get("standards", {}))
         self.last_output: Path | None = None
+        self.show_hints = True                        # read on the UI thread before each build
         self._save_timer = QTimer(self)               # many quick changes, one write to disk
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
@@ -386,9 +420,16 @@ class LauncherWindow(QMainWindow):
 
         self.tasks = ui.TaskRunner(self.console)
         self.tasks.busy_changed.connect(self._on_busy)
+        self.hud = ui.Hud(root)
 
         for key, slot in (("Ctrl+O", self.browse), ("Ctrl+Shift+O", self.browse_folder), ("Ctrl+B", self.build),
-                          ("F5", self.run), ("Shift+F5", self.stop)):
+                          ("F5", self.run), ("Shift+F5", self.stop), ("Ctrl+N", self.new_file),
+                          ("Ctrl+K", self.open_palette), ("Ctrl+P", self.open_palette),
+                          ("Ctrl+Shift+P", self.open_palette), ("Ctrl+=", lambda: self.zoom_output(1)),
+                          ("Ctrl++", lambda: self.zoom_output(1)), ("Ctrl+-", lambda: self.zoom_output(-1)),
+                          ("Ctrl+0", lambda: self.zoom_output(0)), ("Ctrl+S", self.save_file),
+                          ("Ctrl+F", self.editor_panel.show_find), ("Ctrl+G", self.editor_panel.ask_line),
+                          (REPLACE_KEY, self.editor_panel.show_replace), ("Ctrl+R", self.go_to_function)):
             QShortcut(QKeySequence(key), self, slot)
 
         # Any option change updates the command preview.
@@ -399,6 +440,19 @@ class LauncherWindow(QMainWindow):
         self.opt.changed.connect(lambda _: self._update_preview())
         self.extra.textChanged.connect(self._update_preview)
         self.mode_box.currentIndexChanged.connect(self._mode_changed)
+        self.console.on_location = self._open_location
+        self.editor_panel.saved.connect(self._file_saved)
+        self.editor_panel.changed_on_disk.connect(self._file_saved)
+        self.editor_panel.b_vscode.clicked.connect(self._editor_to_vscode)
+        self.editor_panel.editor.set_autocomplete(self.checks["autocomplete"].isChecked())
+        self.checks["autocomplete"].toggled.connect(self.editor_panel.editor.set_autocomplete)
+        self.editor_panel.editor.set_param_hints(self.checks["param_hints"].isChecked())
+        self.checks["param_hints"].toggled.connect(self.editor_panel.editor.set_param_hints)
+        self.limit_box.valueChanged.connect(lambda *_: self.save_soon())
+        self._rerun_timer = QTimer(self)              # "run on save": one run per burst of saves
+        self._rerun_timer.setSingleShot(True)
+        self._rerun_timer.setInterval(300)
+        self._rerun_timer.timeout.connect(self._run_after_save)
 
         last = s.get("file")
         if last and Path(last).is_file():
@@ -409,132 +463,225 @@ class LauncherWindow(QMainWindow):
         if folder and Path(folder).is_dir():
             self.explorer.open(Path(folder))
         self._mode_changed()
-        self.console.write("Open a folder (Ctrl+Shift+O) or a single .c or .cpp file (Ctrl+O), "
-                           "then press F5 to build and run.", "muted")
+        if s.get("output_size"):
+            f = self.console.font()
+            f.setPointSize(int(s.get("output_size")))
+            self.console.setFont(f)
+        self.console.write("Open a folder (Ctrl+Shift+O), a file (Ctrl+O) or start a new one (Ctrl+N), "
+                           "then press F5 to build and run. Ctrl+K searches everything.", "muted")
         self.tasks.run("Looking for GCC...", lambda: toolchain.compiler_info("cpp"), self._show_compiler)
 
     # ------------------------------------------------------------ layout
     def _build_header(self) -> QWidget:
         self.compiler_pill = ui.label("GCC: checking...", "pill")
-        self.b_build = ui.button("Build   Ctrl+B", self.build)
-        self.b_run = ui.button("Run   F5", lambda: self.run(), primary=True)
-        self.b_stop = ui.button("Stop", self.stop)
+        self.b_new = ui.button("New", self.new_file, icon="doc.plus")
+        self.b_new.setToolTip("New file from a template (Ctrl+N)")
+        self.b_search = ui.button("", self.open_palette, icon="search", tool=True)
+        self.b_search.setToolTip("Search files and actions (Ctrl+K)")
+        self.b_look = ui.button("", tool=True, icon="appearance")
+        self.b_look.setToolTip("Appearance: light, dark, accent colour, font")
+        self.b_look.clicked.connect(self._appearance_menu)
+        self.b_build = ui.button("Build", self.build, icon="hammer")
+        self.b_build.setToolTip("Build (Ctrl+B)")
+        self.b_run = ui.button("Run", lambda: self.run(), primary=True, icon="play")
+        self.b_run.setToolTip("F5")
+        self.b_stop = ui.button("", self.stop, icon="stop", tool=True)
+        self.b_stop.setToolTip("Stop (Shift+F5)")
         self.b_stop.setEnabled(False)
-        return ui.row(ui.label("Launcher", "title"), self.compiler_pill, "stretch",
-                      self.b_build, self.b_run, self.b_stop, spacing=10, stretch_end=False)
 
-    def _caps(self, lay: QVBoxLayout, text: str) -> None:
-        lay.addSpacing(10)
-        lay.addWidget(ui.label(text.upper(), "caps"))
+        # Xcode's activity view: file, state, progress, in the middle of the toolbar.
+        self.activity = ui.ActivityView()
+        self.status_dot = self.activity.dot
+        self.status_label = self.activity.status
+        self.progress = self.activity.progress
+        self.b_show = ui.button("Show", self.show_output, flat=True)
+        self.b_show.setToolTip("Open the folder that holds the executable just made")
+        self.b_show.hide()
+        self.activity.extra.addWidget(self.b_show)
+
+        left = ui.row(ui.label("Launcher", "title"), self.compiler_pill, spacing=10)
+        right = ui.row(self.b_look, self.b_search, self.b_new, ui.divider_v(), self.b_build, self.b_run,
+                       self.b_stop, spacing=8, stretch_end=False)
+        bar = QWidget()
+        bar.setObjectName("toolbar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        lay.addWidget(left, 1)
+        lay.addWidget(self.activity, 2)
+        lay.addWidget(right, 1, Qt.AlignmentFlag.AlignRight)
+        return bar
+
+    def _appearance_menu(self) -> None:
+        menu = ui.appearance_menu(self)
+        menu.exec(self.b_look.mapToGlobal(self.b_look.rect().bottomLeft()))
 
     def _build_panel(self) -> QWidget:
+        """The options, as System Settings shows them: captions over grouped lists, a title on
+        the left of each row and its control (switch, menu, field) on the right."""
         s = self.settings
-        frame, lay = ui.card()
+        content = QWidget()
+        content.setObjectName("row")
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(2, 0, 10, 12)
         lay.setSpacing(6)
+        self.groups: list[ui.Group] = []
 
-        self._caps(lay, "Source file")
-        self.file_label = ui.label("No file selected", "faint", wrap=True)
-        self.file_dir = ui.label("", "faint", wrap=True)
-        lay.addWidget(self.file_label)
-        lay.addWidget(self.file_dir)
-        self.recent_btn = ui.button("Recent")
+        def group(title: str) -> ui.Group:
+            if self.groups:
+                lay.addSpacing(10)
+            lay.addWidget(ui.section(title))
+            g = ui.Group()
+            lay.addWidget(g)
+            self.groups.append(g)
+            return g
+
+        self.checks: dict[str, QCheckBox] = {}
+        self.switch_rows: dict[str, ui.SwitchRow] = {}
+
+        def switch(g: ui.Group, key: str, title: str, detail: str, default: bool, tip: str = "") -> ui.SwitchRow:
+            r = ui.SwitchRow(title, detail, bool(s.get(key, default)), tip)
+            self.checks[key] = r.box
+            self.switch_rows[key] = r
+            g.add(r)
+            return r
+
+        # ---- file
+        g = group("Source file")
+        self.file_label = ui.label("No file selected", "rowtitle", wrap=True)
+        self.file_dir = ui.label("Open a file or a folder to start.", "rowdetail", wrap=True)
+        head = QWidget()
+        head.setObjectName("grouprow")
+        hl = QVBoxLayout(head)
+        hl.setContentsMargins(14, 8, 12, 8)
+        hl.setSpacing(1)
+        hl.addWidget(self.file_label)
+        hl.addWidget(self.file_dir)
+        g.add(head)
+        self.recent_btn = ui.button("Recent", flat=True)
+        self.recent_btn.setProperty("hasmenu", True)
         self.recent_menu = QMenu(self)
         self.recent_btn.setMenu(self.recent_menu)
-        lay.addWidget(ui.row(ui.button("Open file...", self.browse), ui.button("Open folder...", self.browse_folder)))
-        lay.addWidget(ui.row(self.recent_btn, ui.button("Edit in VS Code", self.edit_in_vscode)))
+        buttons = ui.row(ui.button("Open...", self.browse, flat=True), ui.button("Folder...", self.browse_folder, flat=True),
+                         self.recent_btn, ui.button("VS Code", self.edit_in_vscode, flat=True), spacing=0)
+        buttons.layout().setContentsMargins(6, 4, 6, 4)
+        g.add(buttons)
         self._fill_recent()
 
-        self._caps(lay, "Language and standard")
+        # ---- language
+        g = group("Language")
         lang = s.get("language", "cpp")
         self.lang = ui.Segmented(["C", "C++"], LANG_LABEL[lang])
+        g.add(ui.FieldRow("Language", self.lang))
         self.std = ui.ComboBox()
         self.std.addItems(toolchain.STANDARDS[lang])
         self.std.setCurrentText(self.std_by_lang[lang])
         self.std.setMinimumWidth(110)
-        lay.addWidget(ui.row(self.lang, self.std, spacing=10))
-
-        self._caps(lay, "Optimisation")
+        g.add(ui.FieldRow("Standard", self.std))
         self.opt = ui.Segmented(toolchain.OPTIMISATIONS, s.get("optimisation", "-O0"))
-        lay.addWidget(ui.row(self.opt))
-        lay.addWidget(ui.label("-O0 for debugging, -O2 for speed.", "faint"))
+        g.add(ui.FieldRow("Optimisation", self.opt, "-O0 to debug, -O2 for speed", stacked=True))
 
-        self.checks: dict[str, QCheckBox] = {}
+        # ---- checks
+        g = group("Compiler checks")
+        switch(g, "warnings", "Warnings", "-Wall -Wextra -Wpedantic", True)
+        switch(g, "werror", "Treat warnings as errors", "-Werror", False)
+        switch(g, "debug", "Debug information", "-g", True)
+        mem = switch(g, "sanitize", "Memory checks", "AddressSanitizer and UBSan: out-of-bounds, use after free, "
+                     "leaks, overflow, with the line", False,
+                     "The program runs about twice as slow, and stops at the first memory error with a report.")
+        if not toolchain.sanitizers_supported():
+            mem.box.setChecked(False)
+            mem.set_enabled(False, "Not available with MinGW GCC on Windows. Use 'Stop on undefined behaviour'.")
+        switch(g, "ub_trap", "Stop on undefined behaviour", "Overflow and bad shifts stop the program", False,
+               "Overflow, bad shifts and similar bugs stop the program instead of giving wrong results.")
+        switch(g, "gnu", "GNU extensions", "gnu17 instead of c17", False)
+        switch(g, "hints", "Explain errors in plain English", "A hint line under each problem", True,
+               "After a failed build or a crash, a hint line says what the message means and the usual fix.")
 
-        def check(key: str, text: str, default: bool, tip: str = "") -> None:
-            box = QCheckBox(text)
-            box.setChecked(bool(s.get(key, default)))
-            if tip:
-                box.setToolTip(tip)
-            self.checks[key] = box
-            lay.addWidget(box)
-
-        self._caps(lay, "Compiler checks")
-        check("warnings", "Warnings  -Wall -Wextra -Wpedantic", True)
-        check("werror", "Treat warnings as errors  -Werror", False)
-        check("debug", "Debug information  -g", True)
-        check("ub_trap", "Stop on undefined behaviour", False,
-              "Overflow, bad shifts and similar bugs stop the program instead of giving wrong results.")
-        check("gnu", "GNU extensions (gnu17 instead of c17)", False)
-
-        self._caps(lay, "Build")
-        check("whole_folder", "Compile every file in the folder", False)
+        # ---- build
+        g = group("Build")
+        switch(g, "whole_folder", "Compile every file in the folder", "For programs split into several files", False)
         if not system.IS_MAC:                     # macOS does not allow fully static executables
-            check("static", "Static link (exe runs anywhere)", False)
-        lay.addWidget(ui.label("Extra flags", "muted"))
+            switch(g, "static", "Static link", "The executable runs without GCC installed", False)
         self.extra = QLineEdit(s.get("extra_flags", ""))
         self.extra.setPlaceholderText("-DDEBUG -Iinclude")
-        lay.addWidget(self.extra)
+        g.add(ui.FieldRow("Extra flags", self.extra, stacked=True))
 
-        self._caps(lay, "Run")
-        lay.addWidget(ui.label("What F5 does", "muted"))
+        # ---- run
+        g = group("Run")
+        self.run_group = g
         self.mode_box = ui.ComboBox()
         for key in toolchain.MODE_KEYS:
             self.mode_box.addItem(toolchain.MODE_TEXT[key], key)
         saved = s.get("run_mode") or ("terminal" if s.get("external") else "here")   # 1.3.0 had a checkbox
         self.mode_box.setCurrentIndex(toolchain.MODE_KEYS.index(saved) if saved in toolchain.MODE_KEYS else 0)
-        lay.addWidget(self.mode_box)
-        self.mode_help = ui.label("", "faint", wrap=True)
-        lay.addWidget(self.mode_help)
+        self.mode_row = g.add(ui.FieldRow("What F5 does", self.mode_box, " ", stacked=True))
+        self.mode_help = self.mode_row.detail
+        switch(g, "run_on_save", "Run again on every save", "Ctrl+S here or a save in VS Code", False,
+               "Each time the file is saved (here with Ctrl+S, or in VS Code), F5 is pressed for you.")
 
-        lay.addWidget(ui.label("Arguments", "muted"))
+        self.limit_box = ui.SpinBox()
+        self.limit_box.setRange(0, 600)
+        self.limit_box.setSuffix(" s")
+        self.limit_box.setSpecialValueText("None")
+        self.limit_box.setValue(int(s.get("time_limit", 0)))
+        self.limit_box.setFixedWidth(96)
+        self.limit_box.setToolTip("Stop the program after this many seconds and report 'time limit exceeded'.")
+        self.limit_row = g.add(ui.FieldRow("Time limit", self.limit_box, "Stops endless loops"))
+
+        self.runs_box = ui.SpinBox()
+        self.runs_box.setRange(2, 1000)
+        self.runs_box.setValue(int(s.get("bench_runs", 10)))
+        self.runs_box.setFixedWidth(96)
+        self.runs_row = g.add(ui.FieldRow("Number of runs", self.runs_box))
+
         self.args = QLineEdit(s.get("args", ""))
         self.args.setPlaceholderText("arg1 arg2")
-        lay.addWidget(self.args)
+        self.args_row = g.add(ui.FieldRow("Arguments", self.args, stacked=True))
 
-        self.stdin_label = ui.label("Input (sent to stdin)", "muted")
-        lay.addWidget(self.stdin_label)
         self.stdin_box = QPlainTextEdit()
         self.stdin_box.setFont(ui.mono_font())
         self.stdin_box.setFixedHeight(70)
         self.stdin_box.setPlaceholderText("4 8 15 16 23 42")
-        lay.addWidget(self.stdin_box)
+        self.stdin_row = g.add(ui.FieldRow("Input", self.stdin_box, stacked=True))
+        self.stdin_label = self.stdin_row.label
 
-        self.expected_label = ui.label("Expected output", "muted")
-        lay.addWidget(self.expected_label)
         self.expected_box = QPlainTextEdit()
         self.expected_box.setFont(ui.mono_font())
         self.expected_box.setFixedHeight(70)
         self.expected_box.setPlaceholderText("Empty: uses <name>.out or <name>.ans next to the file")
-        lay.addWidget(self.expected_box)
+        self.expected_row = g.add(ui.FieldRow("Expected output", self.expected_box, stacked=True))
+        self.expected_label = self.expected_row.label
 
-        self.runs_label = ui.label("Number of runs", "muted")
-        self.runs_box = ui.SpinBox()
-        self.runs_box.setRange(2, 1000)
-        self.runs_box.setValue(int(s.get("bench_runs", 10)))
-        self.runs_box.setFixedWidth(90)
-        self.runs_row = ui.row(self.runs_label, self.runs_box, spacing=10)
-        lay.addWidget(self.runs_row)
+        # ---- editor
+        g = group("Editor")
+        switch(g, "autocomplete", "Suggest names while typing", "Keywords, the standard library and your names; "
+               "Tab or Enter accepts, Ctrl+Space asks", True)
+        switch(g, "param_hints", "Show parameter hints", "Above the cursor while you type a call: printf(, "
+               "std::sort(, your own functions. Ctrl+Shift+Space asks", True)
         lay.addStretch(1)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.verticalScrollBar().setSingleStep(24)
-        scroll.setWidget(frame)
-        scroll.setFixedWidth(370)
+        scroll.setWidget(content)
+        scroll.setFixedWidth(372)
         return scroll
 
     def _build_output(self) -> QWidget:
+        self.editor_panel = EditorPanel()
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(10)
+        self.splitter.addWidget(self.editor_panel)
+        self.splitter.addWidget(self._build_results())
+        sizes = self.settings.get("split") or [460, 300]
+        self.splitter.setSizes([int(x) for x in sizes])
+        self.splitter.splitterMoved.connect(lambda *_: self.save_soon())
+        return self.splitter
+
+    def _build_results(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -551,18 +698,6 @@ class LauncherWindow(QMainWindow):
 
         out_frame, self.console = ui.console_panel("Output  (double-click an error to open it)")
         lay.addWidget(out_frame, 1)
-
-        self.status_dot = ui.Dot()
-        self.status_label = ui.label("Ready", "muted")
-        self.progress = QProgressBar()                # moving bar while something runs
-        self.progress.setTextVisible(False)
-        self.progress.setRange(0, 0)
-        self.progress.setFixedWidth(120)
-        self.progress.hide()
-        self.b_show = ui.button("Show executable", self.show_output, flat=True)
-        self.b_show.setToolTip("Open the folder that holds the executable just made")
-        self.b_show.hide()
-        lay.addWidget(ui.row(self.status_dot, self.status_label, self.progress, self.b_show, spacing=6))
         return w
 
     # ------------------------------------------------------------ state
@@ -611,6 +746,7 @@ class LauncherWindow(QMainWindow):
             language=self._lang(), standard=self.std.currentText(), optimisation=self.opt.value(),
             warnings=self._checked("warnings"), debug=self._checked("debug"), werror=self._checked("werror"),
             ub_trap=self._checked("ub_trap"), static=self._checked("static"), gnu=self._checked("gnu"),
+            sanitize=self._checked("sanitize") and toolchain.sanitizers_supported(),
             extra_flags=self.extra.text(), gcc_major=self.gcc_major,
         )
 
@@ -620,16 +756,17 @@ class LauncherWindow(QMainWindow):
     def _mode_changed(self, *_) -> None:
         mode = self.mode()
         self.mode_help.setText(toolchain.MODE_HELP[mode])
-        self.b_run.setText(f"{toolchain.MODE_BUTTON[mode]}   F5")
-        uses_input = mode in ("here", "check", "bench")
-        self.stdin_label.setVisible(uses_input)
-        self.stdin_box.setVisible(uses_input)
-        self.stdin_label.setText("Input (empty: uses <name>.in if there is one)" if mode == "check"
-                                 else "Input (sent to stdin)")
-        self.expected_label.setVisible(mode == "check")
-        self.expected_box.setVisible(mode == "check")
-        self.runs_row.setVisible(mode == "bench")
-        self.args.setEnabled(mode != "exe")
+        self.b_run.setText(" " + toolchain.MODE_BUTTON[mode])
+        self.b_run.setToolTip(f"{toolchain.MODE_HELP[mode]}  (F5)")
+        uses_input = mode in ("here", "check", "bench", "compare")
+        self.stdin_row.setVisible(uses_input)
+        self.stdin_label.setText("Input  (empty: <name>.in)" if mode == "check" else "Input  (sent to stdin)")
+        self.expected_row.setVisible(mode == "check")
+        self.runs_row.setVisible(mode in ("bench", "compare"))
+        self.limit_row.setVisible(mode in ("here", "check", "tests"))
+        self.args_row.setVisible(mode not in toolchain.NO_RUN_MODES)
+        self.args.setEnabled(mode not in ("exe", *toolchain.NO_RUN_MODES))
+        self.run_group.refresh()
         self._update_preview()
         self.save_soon()
 
@@ -641,31 +778,47 @@ class LauncherWindow(QMainWindow):
         if lang not in self._compilers:
             self._compilers[lang] = toolchain.find_compiler(lang)
         compiler = self._compilers[lang] or toolchain.compiler_name(lang)
-        sources = toolchain.collect_sources(self.file, self._checked("whole_folder"))
+        sources = self._sources(self._checked("whole_folder"))
         opts = self.options()
         if mode in ("exe", "exe_run"):
             opts, out = toolchain.standalone_options(opts), toolchain.standalone_path(self.file)
         elif mode == "debug":
             opts, out = toolchain.debug_options(opts), toolchain.debug_path(self.file)
+        elif mode == "asm":
+            out = toolchain.assembly_path(self.file)
+            return Plan(toolchain.assembly_command(compiler, self.file, out, opts), out, [self.file],
+                        toolchain.assembly_options(opts), self.file)
+        elif mode == "vec":
+            cmd = toolchain.vectorise_command(compiler, self.file, opts)
+            return Plan(cmd, Path(cmd[cmd.index("-o") + 1]), [self.file], toolchain.vectorise_options(opts), self.file)
         else:
             out = toolchain.output_path(self.file)
         return Plan(toolchain.build_command(compiler, sources, out, opts), out, sources, opts, self.file)
+
+    def _sources(self, whole_folder: bool) -> list[Path]:
+        """collect_sources, remembered until the folder changes: the preview asks for it on
+        every keystroke, and listing a folder of 300 files each time made typing lag."""
+        if not whole_folder:
+            return [self.file]
+        try:
+            stamp = self.file.parent.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        key = (self.file, stamp, self._lang())
+        if getattr(self, "_sources_key", None) != key:
+            self._sources_key, self._sources_val = key, toolchain.collect_sources(self.file, True)
+        return self._sources_val
 
     def _update_preview(self, *_):
         plan = self._command(self.mode()) if hasattr(self, "mode_box") else self._command()
         if not plan:
             self.preview.setText("Open a file to see the GCC command.")
             return
-        shown = [Path(plan.cmd[0]).name] + [self._short(c) for c in plan.cmd[1:]]
-        self.preview.setText(system.format_cmd(shown))
-
-    def _short(self, arg: str) -> str:
-        if self.file:
-            try:
-                return str(Path(arg).relative_to(self.file.parent))
-            except ValueError:
-                pass
-        return arg
+        prefix = str(self.file.parent) + os.sep
+        shown = [Path(plan.cmd[0]).name] + [c[len(prefix):] if c.startswith(prefix) else c for c in plan.cmd[1:]]
+        text = system.format_cmd(shown)
+        if text != self.preview.text():           # an unchanged label is not laid out again
+            self.preview.setText(text)
 
     # ------------------------------------------------------------- files
     def browse(self) -> None:
@@ -694,10 +847,15 @@ class LauncherWindow(QMainWindow):
                 self.set_file(first)
         self.explorer.select(self.file)
 
-    def set_file(self, path: Path) -> None:
+    def set_file(self, path: Path) -> bool:
+        """Make `path` the current file and show it in the editor. False if the user chose
+        to stay on a file with unsaved changes."""
         # Absolute, because GCC runs inside the file's folder: a relative path such as
         # "examples/c/a.c" would then point at examples/c/examples/c/a.c.
         path = Path(path).resolve()
+        if path != self.file and not self._confirm_leave():
+            self.explorer.select(self.file)
+            return False
         lang = toolchain.detect_language(path)
         if lang is None:
             self.console.write(f"warning: {path.name} is not a .c or .cpp file. Choose the language yourself.")
@@ -710,12 +868,95 @@ class LauncherWindow(QMainWindow):
         self.file_label.style().unpolish(self.file_label)
         self.file_label.style().polish(self.file_label)
         self.file_dir.setText(str(path.parent))
+        self.activity.set_file(path.name)
         recent = [str(path)] + [r for r in self.settings.get("recent", []) if r != str(path)]
         self.settings.set("recent", recent[:8])
         self._fill_recent()
         self.explorer.select(path)
+        if self.editor_panel.path != path or not self.editor_panel.dirty:
+            self.editor_panel.load(path)
         self._update_preview()
         self.save_soon()                          # arrow keys in the tree: one write, not one per file
+        return True
+
+    # ------------------------------------------------------------- editor
+    def _confirm_leave(self) -> bool:
+        """Before the editor shows another file: save, discard or stay. True to go on."""
+        panel = self.editor_panel
+        if not panel.dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Unsaved changes")
+        box.setText(f"Save the changes to {panel.path.name}?")
+        box.setInformativeText("If you do not save them, they are lost.")
+        save = box.addButton("Save", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Don't save", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save)
+        box.exec()
+        if box.clickedButton() is cancel:
+            return False
+        if box.clickedButton() is save:
+            return panel.save()
+        panel.editor.document().setModified(False)
+        return True
+
+    def save_file(self) -> None:
+        if self.editor_panel.path and not self.editor_panel.dirty:
+            self._file_saved(self.editor_panel.path)    # Ctrl+S with nothing new still re-runs on save
+        else:
+            self.editor_panel.save()
+
+    def _file_saved(self, path) -> None:
+        if self.checks["run_on_save"].isChecked() and self.file and Path(path) == self.file:
+            self._rerun_timer.start()
+
+    def _run_after_save(self) -> None:
+        if self.tasks.busy:
+            self.stop()                               # an old run of the old code: replace it
+            QTimer.singleShot(200, self._run_after_save)
+            return
+        self.run()
+
+    def _editor_to_vscode(self) -> None:
+        if self.editor_panel.path:
+            self.editor_panel.save()
+            line = self.editor_panel.editor.textCursor().blockNumber() + 1
+            if not system.open_in_vscode(self.editor_panel.path, line):
+                self.console.write("warning: VS Code not found. Install the Classic pack.")
+
+    def _open_location(self, name: str, line: int, column: int) -> bool:
+        """Double-click on "file:line:col: error": show it in the editor. False lets the
+        console fall back to VS Code (a file the editor cannot show)."""
+        p = Path(name)
+        if not p.is_absolute() and self.file:
+            p = self.file.parent / p
+        try:
+            p = p.resolve()
+        except OSError:
+            return False
+        if not p.is_file() or p.suffix.lower() not in (*toolchain.C_EXTENSIONS, *toolchain.CPP_EXTENSIONS,
+                                                         ".h", ".hpp", ".hh", ".hxx", ".inl", ".tpp"):
+            return False
+        if p != self.editor_panel.path:
+            if toolchain.detect_language(p) is not None:
+                if not self.set_file(p):
+                    return True
+            else:                                     # a header: show it, keep building the same file
+                if not self._confirm_leave():
+                    return True
+                self.editor_panel.load(p)
+        self.editor_panel.editor.go_to(line, column)
+        return True
+
+    def _show_diagnostics(self, plan: Plan, lines: list[str]) -> None:
+        panel = self.editor_panel
+        if panel.path:
+            diags = codetools.parse_diagnostics(lines, panel.path, plan.cwd)
+            panel.editor.set_diagnostics(diags)
+            first = next((d for d in diags if d.severity == "error"), None)
+            if first:                                 # show the first error without a double-click
+                panel.editor.go_to(first.line, first.column, focus=False)
 
     def _fill_recent(self) -> None:
         self.recent_menu.clear()
@@ -767,8 +1008,14 @@ class LauncherWindow(QMainWindow):
         out.parent.mkdir(parents=True, exist_ok=True)
         self.tasks.ui(lambda: (self.b_stop.setEnabled(True), self._set_status("busy", "Compiling...")))
         start = time.perf_counter()
-        rc = system.run_stream(cmd, self.tasks.log, env=system.toolchain_env(), cwd=plan.cwd)
+        seen: list[str] = []
+
+        def log(line: str) -> None:
+            seen.append(line)
+            self.tasks.log(line)
+        rc = system.run_stream(cmd, log, env=system.toolchain_env(), cwd=plan.cwd)
         took = time.perf_counter() - start
+        self.tasks.ui(lambda: self._show_diagnostics(plan, seen))
         if rc == system.EXIT_CANCELLED:
             self.tasks.ui(lambda: self._set_status("error", "Build cancelled"))
             return False
@@ -778,6 +1025,13 @@ class LauncherWindow(QMainWindow):
             self.tasks.ui(lambda: self._set_status("ok", f"Built in {took:.2f} s"))
             return True
         self.tasks.log(f"error: build failed (exit {rc}).")
+        self.tasks.ui(lambda: self.hud.show_message("Build Failed", "error"))
+        if self.show_hints:
+            found = hints.hints_for(seen)
+            if found:
+                self.tasks.log("──────────────────────────────")
+                for h in found:
+                    self.tasks.log(f"hint: {h}")
         self.tasks.ui(lambda: self._set_status("error", "Build failed"))
         return False
 
@@ -794,7 +1048,11 @@ class LauncherWindow(QMainWindow):
         if not self.file.is_file():
             self.console.write(f"error: {self.file} no longer exists.")
             return None
+        if self.editor_panel.dirty and not self.editor_panel.save():
+            self.console.write(f"error: could not save {self.editor_panel.path.name}; nothing was built.")
+            return None
         self._save()
+        self.show_hints = self.checks["hints"].isChecked()
         self.console.clear()
         self.b_show.hide()
         return self._command(mode)
@@ -802,7 +1060,8 @@ class LauncherWindow(QMainWindow):
     def build(self) -> None:
         plan = self._ready()
         if plan:
-            self.tasks.run("Building...", lambda: self._compile(plan))
+            self.tasks.run("Building...", lambda: self._compile(plan),
+                           lambda ok: self.hud.show_message("Build Succeeded") if ok is True else None)
 
     def run(self, mode: str | None = None) -> None:
         """F5: build if needed, then do what the run mode says."""
@@ -814,16 +1073,28 @@ class LauncherWindow(QMainWindow):
         stdin_text = self.stdin_box.toPlainText()
         expected = self.expected_box.toPlainText()
         runs = self.runs_box.value()
+        limit = float(self.limit_box.value())
+        env = self._run_env(plan)
         jobs = {
-            "here": lambda: self._run_captured(plan.out, args, stdin_text, plan.cwd),
+            "here": lambda: self._run_captured(plan.out, args, stdin_text, plan.cwd, limit=limit, env=env),
             "terminal": lambda: self._run_external(plan.out, args, plan.cwd),
             "exe": lambda: self._report_standalone(plan),
             "exe_run": lambda: (self._report_standalone(plan),
                                 self._run_external(plan.out, args, plan.cwd, standalone=True)),
-            "check": lambda: self._run_check(plan, args, stdin_text, expected),
+            "check": lambda: self._run_check(plan, args, stdin_text, expected, limit, env),
+            "tests": lambda: self._run_tests(plan, args, limit, env),
             "bench": lambda: self._run_bench(plan, args, stdin_text, runs),
             "debug": lambda: self._run_debugger(plan, args),
         }
+
+        if mode in toolchain.NO_RUN_MODES:
+            self.tasks.run(f"{toolchain.MODE_TEXT[mode]}...",
+                           lambda: self._show_assembly(plan) if mode == "asm" else self._show_vectorisation(plan))
+            return
+
+        if mode == "compare":
+            self.tasks.run(f"{toolchain.MODE_TEXT[mode]}...", lambda: self._run_compare(plan, args, stdin_text, runs))
+            return
 
         def job():
             if mode == "bench" and plan.opts.optimisation == "-O0":
@@ -834,10 +1105,25 @@ class LauncherWindow(QMainWindow):
         self.tasks.run(f"{toolchain.MODE_TEXT[mode]}...", job)
 
     # ---------------------------------------------------------- run modes
-    def _popen(self, exe: Path, args: list[str], cwd: Path, **kw) -> subprocess.Popen:
-        return subprocess.Popen([str(exe), *args], cwd=cwd, env=system.toolchain_env(), **kw,
+    def _run_env(self, plan: Plan) -> dict:
+        """The program's environment: GCC's folders on PATH, and readable sanitizer reports."""
+        return toolchain.sanitizer_env() if plan.opts.sanitize else system.toolchain_env()
+
+    def _popen(self, exe: Path, args: list[str], cwd: Path, env: dict | None = None, measure: bool = False,
+               **kw) -> subprocess.Popen:
+        """Start the program. With measure, through the devkit-run helper on Linux and macOS,
+        so its peak memory can be read afterwards (proc.devkit_stats; see system.wait_with_usage)."""
+        cmd = [str(exe), *args]
+        stats = None
+        helper = toolchain.memory_helper() if measure else None
+        if helper:
+            stats = exe.parent / f".{exe.name}.{os.getpid()}-{threading.get_ident()}.mem"
+            cmd = [helper, str(stats), *cmd]
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env or system.toolchain_env(), **kw,
                                 **({"creationflags": system.CREATE_NO_WINDOW} if system.IS_WINDOWS
                                    else {"start_new_session": True}))
+        proc.devkit_stats = stats
+        return proc
 
     def _run_external(self, exe: Path, args: list[str], cwd: Path, standalone: bool = False) -> None:
         # A standalone executable starts with the user's own environment, without GCC's
@@ -861,19 +1147,21 @@ class LauncherWindow(QMainWindow):
         self.tasks.ui(lambda: self._set_status("ok", "Running in a separate terminal"))
 
     def _run_captured(self, exe: Path, args: list[str], stdin_text: str, cwd: Path,
-                      collect: bool = False) -> tuple[int | None, str]:
-        """Run in the Output panel. With collect=True also return what it printed."""
+                      collect: bool = False, limit: float = 0, env: dict | None = None) -> tuple[int | None, str]:
+        """Run in the Output panel. With collect=True also return what it printed.
+        limit > 0 stops the program after that many seconds (time limit exceeded)."""
         self.tasks.log("$ " + system.format_cmd([exe.name, *args]))
         self.tasks.log("──────────────────────────────")
         try:
-            proc = self._popen(exe, args, cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT)
+            proc = self._popen(exe, args, cwd, env, measure=True, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as exc:
             self.tasks.log(f"error: could not start the program: {exc}")
             self.tasks.ui(lambda: self._set_status("error", "Could not start the program"))
             return None, ""
         self.proc = proc
         self.tasks.ui(lambda: (self.b_stop.setEnabled(True), self._set_status("busy", "Running...")))
+        timed_out = self._start_limit(proc, limit)
 
         def feed():
             try:
@@ -888,30 +1176,90 @@ class LauncherWindow(QMainWindow):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         kept: list[str] = []
         kept_size = 0
+        tail = ""                                     # the last 64 KB, searched for sanitizer reports
         while True:
             chunk = proc.stdout.read1(4096)
             if not chunk:
                 break
             text = decoder.decode(chunk).replace("\r\n", "\n")
             self.tasks.raw(text)
+            tail = (tail + text)[-65536:]
             if collect and kept_size < 50_000_000:
                 kept.append(text)
                 kept_size += len(text)
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            self.tasks.raw(tail)
-            kept.append(tail)
-        rc = proc.wait()
+        rest = decoder.decode(b"", final=True)
+        if rest:
+            self.tasks.raw(rest)
+            kept.append(rest)
+            tail += rest
+        rc, peak = system.wait_with_usage(proc, proc.devkit_stats)
+        timed_out.cancel()
         proc.stdout.close()
         took = time.perf_counter() - start
         self.proc = None
         self.tasks.raw("\n")
         self.tasks.log("──────────────────────────────")
+        mem = f"  ·  peak memory {system.format_bytes(peak)}" if peak else ""
+        if timed_out.fired:
+            self.tasks.log(f"error: time limit exceeded: stopped after {limit:g} s")
+            if self.show_hints:
+                self.tasks.log(f"hint: {hints.TIME_LIMIT_HINT}")
+            self.tasks.ui(lambda: (self.b_stop.setEnabled(False), self._set_status("error", "Time limit exceeded")))
+            return None, "".join(kept)
         desc = toolchain.describe_exit(rc)
-        self.tasks.log(f"✓ Finished in {took:.3f} s, {desc}" if rc == 0 else f"error: {desc} (after {took:.3f} s)")
+        self.tasks.log(f"✓ Finished in {took:.3f} s, {desc}{mem}" if rc == 0
+                       else f"error: {desc} (after {took:.3f} s){mem}")
+        if self.show_hints and rc not in (0, system.EXIT_CANCELLED):
+            found = hints.sanitizer_hints(tail.splitlines())
+            crash = hints.crash_hint(desc) if rc != 1 else None
+            for h in found or ([crash] if crash else []):
+                self.tasks.log(f"hint: {h}")
         state = "ok" if rc == 0 else "error"
-        self.tasks.ui(lambda: (self.b_stop.setEnabled(False), self._set_status(state, f"Finished: {desc}")))
+        status = f"Finished in {toolchain.format_seconds(took)}" if rc == 0 else f"Finished: {desc}"
+        self.tasks.ui(lambda: (self.b_stop.setEnabled(False), self._set_status(state, status)))
         return rc, "".join(kept)
+
+    def _start_limit(self, proc: subprocess.Popen, limit: float) -> "_Limit":
+        lim = _Limit(proc, limit)
+        lim.start()
+        return lim
+
+    def _run_once(self, exe: Path, args: list[str], data: bytes, cwd: Path, limit: float,
+                  env: dict | None) -> toolchain.RunResult:
+        """Run the program quietly, its output kept (not shown), for tests and comparisons."""
+        try:
+            proc = self._popen(exe, args, cwd, env, measure=True, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as exc:
+            return toolchain.RunResult(None, str(exc), 0.0)
+        self.proc = proc
+        lim = self._start_limit(proc, limit)
+
+        def feed():
+            try:
+                if data:
+                    proc.stdin.write(data)
+                proc.stdin.close()
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+        start = time.perf_counter()
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = proc.stdout.read1(65536)
+            if not chunk:
+                break
+            if size < 20_000_000:                      # a runaway printer must not eat the memory
+                chunks.append(chunk)
+                size += len(chunk)
+        rc, peak = system.wait_with_usage(proc, proc.devkit_stats)
+        took = time.perf_counter() - start
+        lim.cancel()
+        proc.stdout.close()
+        self.proc = None
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        return toolchain.RunResult(None if lim.fired else rc, text, took, peak, lim.fired)
 
     def _report_standalone(self, plan: Plan) -> None:
         size = plan.out.stat().st_size / 1024 if plan.out.exists() else 0
@@ -932,7 +1280,8 @@ class LauncherWindow(QMainWindow):
             self._set_status("ok", f"Made {out.name}")
         self.tasks.ui(done)
 
-    def _run_check(self, plan: Plan, args: list[str], stdin_text: str, expected: str) -> None:
+    def _run_check(self, plan: Plan, args: list[str], stdin_text: str, expected: str, limit: float = 0,
+                   env: dict | None = None) -> None:
         sample_in, sample_out = toolchain.sample_files(plan.file)
         if not stdin_text and sample_in:
             stdin_text = sample_in.read_text(encoding="utf-8", errors="replace")
@@ -945,19 +1294,141 @@ class LauncherWindow(QMainWindow):
                 return
             expected = sample_out.read_text(encoding="utf-8", errors="replace")
             self.tasks.log(f"Expected output from {sample_out.name}")
-        rc, got = self._run_captured(plan.out, args, stdin_text, plan.cwd, collect=True)
+        rc, got = self._run_captured(plan.out, args, stdin_text, plan.cwd, collect=True, limit=limit, env=env)
         if rc is None:
+            self.tasks.ui(lambda: self.hud.show_message("Time Limit Exceeded" if limit else "Did Not Run", "error"))
             return
         same, why = toolchain.compare_output(got, expected)
         if same and rc == 0:
             self.tasks.log(f"✓ Accepted: {why}")
-            self.tasks.ui(lambda: self._set_status("ok", "Accepted: output matches"))
+            self.tasks.ui(lambda: (self._set_status("ok", "Accepted: output matches"),
+                                   self.hud.show_message("Accepted")))
         elif same:
             self.tasks.log(f"error: right output, but the program ended with {toolchain.describe_exit(rc)}")
-            self.tasks.ui(lambda: self._set_status("error", "Runtime error"))
+            self.tasks.ui(lambda: (self._set_status("error", "Runtime error"), self.hud.show_message("Runtime Error", "error")))
         else:
             self.tasks.log(f"error: wrong answer, {why}")
-            self.tasks.ui(lambda: self._set_status("error", "Wrong answer"))
+            self.tasks.ui(lambda: (self._set_status("error", "Wrong answer"), self.hud.show_message("Wrong Answer", "error")))
+
+    TEST_LIMIT_DEFAULT = 10.0
+
+    def _run_tests(self, plan: Plan, args: list[str], limit: float, env: dict | None) -> None:
+        """Every sample next to the file, each with a judge's verdict, then a summary."""
+        samples = toolchain.find_samples(plan.file)
+        stem = plan.file.stem
+        if not samples:
+            self.tasks.log(f"error: no samples found for {plan.file.name}. Put them next to it as {stem}.in + "
+                           f"{stem}.out, {stem}.2.in + {stem}.2.out..., or in a tests/ folder as 1.in + 1.out...")
+            self.tasks.ui(lambda: self._set_status("error", "No samples found"))
+            return
+        if not limit:
+            limit = self.TEST_LIMIT_DEFAULT
+            self.tasks.log(f"note: no time limit set, so each test stops after {limit:g} s.")
+        n = len(samples)
+        self.tasks.log(f"$ {system.format_cmd([plan.out.name, *args])}   on {n} sample{'s' * (n != 1)}, "
+                       f"time limit {limit:g} s")
+        self.tasks.log("──────────────────────────────")
+        self.tasks.log(f"   #  {'test':<16}{'verdict':<22}{'time':>8}{'memory':>11}")
+        self.tasks.ui(lambda: (self.b_stop.setEnabled(True), self._set_status("busy", f"Testing 0 of {n}...")))
+        passed = done = 0
+        slowest = 0.0
+        for i, smp in enumerate(samples, start=1):
+            if system.cancelled():
+                break
+            try:
+                data = smp.input.read_bytes() if smp.input else b""
+                expected = smp.expected.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                self.tasks.log(f"error: {smp.name}: cannot read the sample: {exc}")
+                continue
+            res = self._run_once(plan.out, args, data, plan.cwd, limit, env)
+            if system.cancelled():
+                break
+            code, why = toolchain.verdict(res, expected)
+            done += 1
+            passed += code == "AC"
+            slowest = max(slowest, res.seconds)
+            mark = "✓" if code == "AC" else "✗"
+            mem = system.format_bytes(res.peak_bytes) if res.peak_bytes else ""
+            self.tasks.log(f"{mark} {i:>2}  {smp.name:<16}{toolchain.VERDICT_TEXT[code]:<22}"
+                           f"{toolchain.format_seconds(res.seconds):>8}{mem:>11}")
+            if code != "AC":
+                self.tasks.log(f"        {why}")
+                if code == "RE":
+                    for line in res.output.rstrip().splitlines()[-3:]:
+                        self.tasks.log(f"        │ {line[:200]}")
+                if self.show_hints:
+                    extra = ([hints.TIME_LIMIT_HINT] if code == "TLE" else
+                             hints.sanitizer_hints(res.output.splitlines(), 1) or
+                             ([hints.crash_hint(why)] if code == "RE" and hints.crash_hint(why) else []))
+                    for h in extra:
+                        self.tasks.log(f"        hint: {h}")
+            self.tasks.ui(lambda k=i: self._set_status("busy", f"Testing {k} of {n}..."))
+        self.tasks.log("──────────────────────────────")
+        if done < n:
+            self.tasks.log(f"Stopped after {done} of {n} tests.")
+            self.tasks.ui(lambda: self._set_status("error", f"Stopped: {passed} of {done} passed"))
+            return
+        if passed == n:
+            self.tasks.log(f"✓ All {n} tests passed  ·  slowest {toolchain.format_seconds(slowest)}")
+            self.tasks.ui(lambda: (self._set_status("ok", f"All {n} tests passed"),
+                                   self.hud.show_message(f"All {n} Tests Passed")))
+        else:
+            self.tasks.log(f"error: {passed} of {n} tests passed")
+            self.tasks.ui(lambda: (self._set_status("error", f"{passed} of {n} tests passed"),
+                                   self.hud.show_message(f"{passed} of {n} Tests Passed", "error")))
+
+    def _run_compare(self, plan: Plan, args: list[str], stdin_text: str, runs: int) -> None:
+        """Build at -O0, -O2, -O3 and time each: what does the optimiser buy here?"""
+        data = (stdin_text + ("" if not stdin_text or stdin_text.endswith("\n") else "\n")).encode("utf-8")
+        env = system.toolchain_env()
+        rows: list[tuple[str, list[float], int]] = []
+        for level in toolchain.COMPARE_LEVELS:
+            if system.cancelled():
+                break
+            opts = toolchain.compare_options(plan.opts, level)
+            out = toolchain.compare_path(plan.file, level)
+            sub = Plan(toolchain.build_command(plan.cmd[0], plan.sources, out, opts), out, plan.sources, opts,
+                       plan.file)
+            self.tasks.log(f"── {level} ──────────────────────────")
+            if not self._build_if_needed(sub):
+                rows.append((level, [], 0))
+                if level == toolchain.COMPARE_LEVELS[0]:
+                    return                            # it does not compile: the errors are above
+                continue
+            self.tasks.ui(lambda lv=level: (self.b_stop.setEnabled(True), self._set_status("busy", f"Timing {lv}...")))
+            times: list[float] = []
+            for _ in range(runs):
+                if system.cancelled():
+                    break
+                res = self._run_once(out, args, data, plan.cwd, 0, env)
+                if res.rc != 0:
+                    self.tasks.log(f"error: {level}: {toolchain.describe_exit(res.rc) if res.rc is not None else 'did not start'}")
+                    times = []
+                    break
+                times.append(res.seconds)
+            if times:
+                self.tasks.log(f"{len(times)} runs, median {toolchain.format_seconds(sorted(times)[len(times) // 2])}")
+            rows.append((level, times, out.stat().st_size if out.exists() else 0))
+        if system.cancelled():
+            self.tasks.ui(lambda: self._set_status("error", "Comparison stopped"))
+            return
+        self.tasks.log("──────────────────────────────")
+        for line in toolchain.compare_table(rows):
+            self.tasks.log(line)
+        timed = [(lv, t) for lv, t, _ in rows if t]
+        if len(timed) >= 2 and rows[0][1]:
+            import statistics
+            best = min(timed, key=lambda r: statistics.median(r[1]))
+            gain = statistics.median(rows[0][1]) / max(statistics.median(best[1]), 1e-9)
+            self.tasks.log(f"✓ Fastest: {best[0]}, {gain:.1f}x the speed of {rows[0][0]}")
+            if max(statistics.median(t) for _, t in timed) < 0.005:
+                self.tasks.log("note: every run takes under 5 ms, mostly starting the program. Give it a bigger "
+                               "input (or a loop) to see what the optimiser changes.")
+            self.tasks.ui(lambda: (self._set_status("ok", f"Fastest: {best[0]} ({gain:.1f}x)"),
+                                   self.hud.show_message(f"{best[0]} is {gain:.1f}x faster")))
+        else:
+            self.tasks.ui(lambda: self._set_status("error", "Comparison failed"))
 
     def _run_bench(self, plan: Plan, args: list[str], stdin_text: str, runs: int) -> None:
         data = (stdin_text + ("" if not stdin_text or stdin_text.endswith("\n") else "\n")).encode("utf-8")
@@ -1019,6 +1490,180 @@ class LauncherWindow(QMainWindow):
                        "Try: break main, run, next, print <variable>, continue, quit.")
         self.tasks.ui(lambda: self._set_status("ok", "Debugger open in a terminal"))
 
+    # ------------------------------------------------- new file, search
+    def _show_assembly(self, plan: Plan) -> None:
+        if not self._compile(plan):
+            return
+        try:
+            text = plan.out.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            self.tasks.log(f"error: cannot read {plan.out.name}: {exc}")
+            return
+        filt = system.find_tool("c++filt")
+        if filt and plan.opts.language == "cpp":      # _Z3sumPKfi  ->  sum(float const*, int)
+            rc, demangled = system.run_capture([filt], env=system.toolchain_env(), cwd=plan.cwd, timeout=30,
+                                               input_text=text)
+            if rc == 0 and demangled.strip():
+                text = demangled
+        lines = codetools.clean_assembly(text, plan.file)
+        count = sum(1 for ln in lines if ln.startswith("        "))
+        self.tasks.log("──────────────────────────────")
+        for ln in lines:
+            self.tasks.log(ln)
+        self.tasks.log("──────────────────────────────")
+        self.tasks.log(f"✓ {count} instructions at {plan.opts.optimisation}. Full file: {plan.out}")
+        if plan.opts.optimisation == "-O0":
+            self.tasks.log("note: -O0 keeps every variable in memory. Choose -O2 to see the code a real build runs.")
+        self.tasks.ui(lambda: self._set_status("ok", f"Assembly: {count} instructions"))
+
+    def _show_vectorisation(self, plan: Plan) -> None:
+        if plan.opts.optimisation != self.opt.value():
+            self.tasks.log(f"note: using {plan.opts.optimisation}: GCC vectorises loops from -O3 "
+                           "(and only a few at -O2).")
+        seen: list[str] = []
+        plan.out.parent.mkdir(parents=True, exist_ok=True)
+        self.tasks.ui(lambda: (self.b_stop.setEnabled(True), self._set_status("busy", "Compiling...")))
+        rc = system.run_stream(plan.cmd, seen.append, env=system.toolchain_env(), cwd=plan.cwd)
+        if rc != 0:
+            for ln in seen:
+                if "error" in ln.lower():
+                    self.tasks.log(ln)
+            self.tasks.log("error: the file does not compile; fix it first (Build shows every message).")
+            self.tasks.ui(lambda: (self._show_diagnostics(plan, seen), self._set_status("error", "Build failed")))
+            return
+        try:
+            plan.out.unlink()
+        except OSError:
+            pass
+        loops = codetools.vectorisation_report(seen, plan.file, plan.cwd)
+        if not loops:
+            self.tasks.log("No loop in this file reached the vectoriser (loops with a fixed, tiny count are "
+                           "often unrolled instead).")
+        for rep in loops:
+            mark = "✓" if rep.vectorised else "✗"
+            what = f"vectorised, {rep.detail}" if rep.vectorised else f"not vectorised: {codetools.explain_reason(rep.detail)}"
+            self.tasks.log(f"{plan.file.name}:{rep.line}: {mark} {what}")
+            self.tasks.log(f"    {rep.code}")
+        done = sum(r.vectorised for r in loops)
+        if loops:
+            self.tasks.log("──────────────────────────────")
+            self.tasks.log(f"✓ {done} of {len(loops)} loops vectorised.")
+            self.tasks.log("note: a float or double sum that is \"vectorised\" may still add one number at a time, "
+                           "to keep the order of the additions. Several separate sums make it really parallel.")
+        self.tasks.ui(lambda: self._set_status("ok", f"{done} of {len(loops)} loops vectorised"))
+
+    def _target_folder(self) -> Path:
+        if self.explorer.folder:
+            return self.explorer.folder
+        if self.file:
+            return self.file.parent
+        return Path.home()
+
+    def new_file(self) -> None:
+        folder = self._target_folder()
+        got = ui.new_file_dialog(self, folder, templates.TEMPLATES, self._lang())
+        if not got:
+            return
+        name, key = got
+        try:
+            files = templates.create(folder, name, key)
+        except FileExistsError as exc:
+            answer = QMessageBox.question(self, "New file", f"{Path(str(exc)).name} already exists. Replace it?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            files = templates.create(folder, name, key, overwrite=True)
+        except OSError as exc:
+            self.console.write(f"error: could not create the file: {exc}")
+            return
+        self.set_file(files[0])
+        if self.explorer.folder:
+            self.explorer.refresh(on_done=lambda: self.explorer.select(files[0]))
+        extra = ", ".join(p.name for p in files[1:])
+        self.console.write(f"✓ Created {files[0].name}" + (f" (with {extra})" if extra else "") + ". Press F5 to run it.")
+
+    def zoom_output(self, step: int) -> None:
+        f = self.console.font()
+        size = 10 if step == 0 else max(7, min(24, f.pointSize() + step))
+        f.setPointSize(size)
+        self.console.setFont(f)
+        self.settings.set("output_size", size)
+        self.save_soon()
+
+    def _palette_items(self) -> list[dict]:
+        items: list[dict] = []
+
+        def add(title, run, detail="", icon=None):
+            items.append({"title": title, "run": run, "detail": detail, "icon": icon})
+        add(self.b_run.text().strip(), lambda: self.run(), "F5", "play")
+        add("Build", self.build, "Ctrl+B", "hammer")
+        add("New file from a template...", self.new_file, "Ctrl+N", "doc.plus")
+        add("Open file...", self.browse, "Ctrl+O", "doc")
+        add("Open folder...", self.browse_folder, "Ctrl+Shift+O", "folder")
+        if self.file:
+            add("Edit in VS Code", self.edit_in_vscode, self.file.name, "doc")
+            add("Save", self.save_file, "Ctrl+S", "doc")
+            add("Find in the file", self.editor_panel.show_find, "Ctrl+F", "search")
+            add("Replace in the file", self.editor_panel.show_replace, REPLACE_KEY, "replace")
+            add("Go to line...", self.editor_panel.ask_line, "Ctrl+G", "search")
+            add("Go to function...", self.go_to_function, "Ctrl+R", "function")
+        mode_icons = {"tests": "list.check", "compare": "chart", "check": "checkmark.circle", "bench": "clock"}
+        for key in toolchain.MODE_KEYS:
+            add(f"Run mode: {toolchain.MODE_TEXT[key]}",
+                lambda k=key: self.mode_box.setCurrentIndex(toolchain.MODE_KEYS.index(k)), "what F5 does",
+                mode_icons.get(key, "terminal"))
+        lang = self._lang()
+        for std in toolchain.supported_standards(lang, self.gcc_major):
+            add(f"Standard: {std}", lambda v=std: self.std.setCurrentText(v), LANG_LABEL[lang], "gear")
+        for o in toolchain.OPTIMISATIONS:
+            add(f"Optimisation: {o}", lambda v=o: (self.opt.set_value(v), self._update_preview()), "", "gear")
+        for key, box in self.checks.items():
+            if box.isEnabled():
+                add(f"{'Turn off' if box.isChecked() else 'Turn on'}: {box.property('title')}",
+                    lambda b=box: b.setChecked(not b.isChecked()), "option", "gear")
+        for key, text in (("light", "Light"), ("dark", "Dark"), ("system", "Automatic")):
+            add(f"Appearance: {text}", lambda k=key: ui.apply_theme(appearance=k), "", "appearance")
+        for acc in ui.ACCENTS:
+            add(f"Accent colour: {acc.capitalize()}", lambda a=acc: ui.apply_theme(accent=a), "", "appearance")
+        add("Clear the output", self.console.clear, "", "terminal")
+        add("Copy the output", lambda: ui.QApplication.clipboard().setText(self.console.toPlainText()), "", "terminal")
+        add("Bigger output text", lambda: self.zoom_output(1), "Ctrl+=", "search")
+        add("Smaller output text", lambda: self.zoom_output(-1), "Ctrl+-", "search")
+        for r in self.settings.get("recent", []):
+            p = Path(r)
+            add(p.name, lambda path=p: self._open_recent(path), f"recent · {p.parent}", "clock")
+        it = QTreeWidgetItemIterator(self.explorer.tree)
+        root = self.explorer.folder
+        prefix = str(root) + os.sep if root else None
+        while it.value():
+            item = it.value()
+            path = Explorer._path(item)
+            if path and not item.data(0, IS_DIR_ROLE):
+                text = str(path)
+                rel = text[len(prefix):] if prefix and text.startswith(prefix) else text
+                items.append({"title": path.name, "detail": rel, "icon": item.icon(0),
+                              "run": lambda pth=path: self.set_file(pth)})
+            it += 1
+        return items
+
+    def _function_items(self) -> list[dict]:
+        ed = self.editor_panel.editor
+        return [{"title": f"{sig.name}({', '.join(sig.params)})", "detail": f"line {sig.line}  ·  {sig.returns}",
+                 "icon": "function", "run": lambda n=sig.line: ed.go_to(n)} for sig in ed.file_signatures()]
+
+    def go_to_function(self) -> None:
+        """Ctrl+R: the functions of the file in the editor, searchable; Enter jumps there."""
+        if not self.editor_panel.path:
+            self.console.write("Open a file first: Ctrl+R lists the functions of the file in the editor.", "muted")
+            return
+        items = self._function_items()
+        if not items:
+            self.console.write(f"No function found in {self.editor_panel.path.name}.", "muted")
+            return
+        ui.CommandPalette(self, items, f"Go to a function in {self.editor_panel.path.name}").exec()
+
+    def open_palette(self) -> None:
+        ui.CommandPalette(self, self._palette_items(), "Search files, run modes, standards, options...").exec()
+
     def show_output(self) -> None:
         if self.last_output:
             system.open_folder(self.last_output.parent)
@@ -1070,6 +1715,9 @@ class LauncherWindow(QMainWindow):
         s.set("args", self.args.text())
         s.set("run_mode", self.mode())
         s.set("bench_runs", self.runs_box.value())
+        s.set("time_limit", self.limit_box.value())
+        if hasattr(self, "splitter"):
+            s.set("split", self.splitter.sizes())
         s.save()
 
     def changeEvent(self, event) -> None:
@@ -1081,6 +1729,9 @@ class LauncherWindow(QMainWindow):
         super().changeEvent(event)
 
     def closeEvent(self, event) -> None:
+        if not self._confirm_leave():
+            event.ignore()
+            return
         self.stop()
         self._save()
         super().closeEvent(event)
@@ -1096,6 +1747,7 @@ def main() -> int:
         elif target.is_file():
             window.set_file(target)
     window.show()
+    ui.style_window(window)
     return app.exec()
 
 
