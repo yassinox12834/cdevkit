@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QFileDialog, QGridLayout, QHBoxLayout, QLineEdit, QMainWindow,
     QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
@@ -130,24 +130,30 @@ class SetupWindow(QMainWindow):
         title = ui.label("C/C++ DevKit", "heading")
         lay.addWidget(title)
         lay.addWidget(ui.label(f"GCC toolchain for {system.PLATFORM_NAME}", "muted"))
-        lay.addSpacing(22)
+        lay.addSpacing(18)
 
         self.nav: dict[str, QPushButton] = {}
         group = QButtonGroup(side)
-        for key, text in (("packs", "Packs"), ("configure", "Configure"), ("verify", "Verify")):
-            b = QPushButton(text)
+        for key, text, icon in (("packs", "Packs", "box"), ("configure", "Configure", "gear"),
+                                ("verify", "Verify", "checkmark.seal")):
+            b = QPushButton("  " + text)
             b.setObjectName("nav")
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            ui.set_symbol(b, icon, size=16)
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
             group.addButton(b)
             lay.addWidget(b)
             self.nav[key] = b
 
         lay.addStretch(1)
-        lay.addWidget(ui.button("Open code launcher", self.open_launcher, primary=True))
+        lay.addWidget(ui.button("Open code launcher", self.open_launcher, primary=True, icon="play"))
         lay.addSpacing(8)
-        lay.addWidget(ui.label(f"v{__version__}", "faint"))
+        self.b_look = ui.button("", tool=True, icon="appearance")
+        self.b_look.setToolTip("Appearance: light, dark, accent colour, font")
+        self.b_look.clicked.connect(lambda: ui.appearance_menu(self).exec(
+            self.b_look.mapToGlobal(self.b_look.rect().topLeft()) - QPoint(0, 150)))
+        lay.addWidget(ui.row(ui.label(f"v{__version__}", "faint"), "stretch", self.b_look, stretch_end=False))
         return side
 
     def show_page(self, key: str) -> None:
@@ -539,6 +545,7 @@ def main() -> int:
     app = ui.create_app("C/C++ DevKit Setup")
     window = SetupWindow()
     window.show()
+    ui.style_window(window)
     return app.exec()
 
 
