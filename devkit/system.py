@@ -188,8 +188,8 @@ def _pump(stream: io.TextIOWrapper, log: Log) -> None:
 
 
 def run_capture(cmd: Sequence[str], *, timeout: float = 20, env: dict | None = None,
-                cwd: str | Path | None = None) -> tuple[int, str]:
-    """Run a command quietly and return (exit code, combined output)."""
+                cwd: str | Path | None = None, input_text: str | None = None) -> tuple[int, str]:
+    """Run a command quietly and return (exit code, combined output). input_text goes to stdin."""
     try:
         res = subprocess.run(
             [str(c) for c in cmd],
@@ -200,12 +200,71 @@ def run_capture(cmd: Sequence[str], *, timeout: float = 20, env: dict | None = N
             timeout=timeout,
             env=env,
             cwd=cwd,
-            stdin=subprocess.DEVNULL,
+            **({"input": input_text} if input_text is not None else {"stdin": subprocess.DEVNULL}),
             **_hidden_window(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
     return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+
+# --------------------------------------------------------------------------
+# Peak memory of a finished program
+# --------------------------------------------------------------------------
+
+def wait_with_usage(proc: subprocess.Popen, stats_file: Path | None = None) -> tuple[int, int | None]:
+    """Wait for `proc` and return (exit code, peak memory in bytes, or None if unknown).
+
+    Windows: the process handle stays open after it ends, so GetProcessMemoryInfo still
+    reads its PeakWorkingSetSize. Linux and macOS: the program was started through the
+    devkit-run helper (toolchain.memory_helper), which wrote ru_maxrss to `stats_file`
+    (kilobytes on Linux, bytes on macOS). Measuring from Python instead would count the
+    launcher's own memory, inherited by the child until exec."""
+    rc = proc.wait()
+    if IS_WINDOWS:
+        return rc, _windows_peak_memory(proc)
+    if not stats_file:
+        return rc, None
+    try:
+        raw = Path(stats_file).read_text().strip()
+        Path(stats_file).unlink()
+        return rc, int(raw) * (1 if IS_MAC else 1024)
+    except (OSError, ValueError):
+        return rc, None
+
+
+def _windows_peak_memory(proc: subprocess.Popen) -> int | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        c = Counters()
+        c.cb = ctypes.sizeof(c)
+        fn = ctypes.windll.kernel32.K32GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        if fn(wintypes.HANDLE(int(proc._handle)), ctypes.byref(c), c.cb):
+            return int(c.PeakWorkingSetSize)
+    except Exception:  # noqa: BLE001  (unknown is fine: the run still counts)
+        pass
+    return None
+
+
+def format_bytes(n: int | None) -> str:
+    """1536 -> '1.5 KB', 3_500_000 -> '3.3 MB'. None -> '?'."""
+    if n is None:
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return "?"
 
 
 # --------------------------------------------------------------------------
