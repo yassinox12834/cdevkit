@@ -6,6 +6,7 @@ import json
 import shlex
 import statistics
 import subprocess
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -45,6 +46,7 @@ class BuildOptions:
     gcc_major: int = 0             # 0 = assume a recent GCC
     strip: bool = False            # -s: drop symbols, a smaller executable
     static_runtime: bool = False   # -static-libgcc (-static-libstdc++): where -static is not allowed
+    sanitize: bool = False         # AddressSanitizer + UndefinedBehaviorSanitizer (Linux, macOS)
 
 
 # Before a standard is final, GCC only accepts its draft name.
@@ -162,6 +164,21 @@ def split_flags(text: str) -> list[str]:
     return shlex.split(text)
 
 
+def sanitizers_supported() -> bool:
+    """MinGW GCC on Windows ships no AddressSanitizer runtime; Linux and macOS GCC do."""
+    return not system.IS_WINDOWS
+
+
+def sanitizer_env(base: dict | None = None) -> dict:
+    """Environment for a sanitized program: stop at the first error, print readable reports.
+    detect_leaks is off on macOS, where LeakSanitizer is not supported by GCC."""
+    env = dict(base if base is not None else system.toolchain_env())
+    env.setdefault("ASAN_OPTIONS", "abort_on_error=0:halt_on_error=1:detect_leaks="
+                   + ("0" if system.IS_MAC else "1") + ":print_summary=1")
+    env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+    return env
+
+
 def build_command(compiler: str, sources: list[Path], output: Path, opts: BuildOptions) -> list[str]:
     cmd = [compiler, std_flag(opts), opts.optimisation]
     if opts.debug:
@@ -170,11 +187,16 @@ def build_command(compiler: str, sources: list[Path], output: Path, opts: BuildO
         cmd += ["-Wall", "-Wextra", "-Wpedantic"]
     if opts.werror:
         cmd.append("-Werror")
-    if opts.ub_trap:
+    sanitize = opts.sanitize and sanitizers_supported()
+    if sanitize:
+        # Out-of-bounds accesses, use after free, leaks (Linux) and undefined behaviour are
+        # reported with the line that caused them. The report replaces the bare trap below.
+        cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+    elif opts.ub_trap:
         # Undefined behaviour stops the program instead of silently continuing.
         # The trap form needs no runtime library, so it works with MinGW.
         cmd += ["-fsanitize=undefined", "-fsanitize-undefined-trap-on-error"]
-    if opts.static:
+    if opts.static and not sanitize:             # the sanitizer runtimes cannot be linked statically
         cmd.append("-static")
     elif opts.static_runtime:
         cmd.append("-static-libgcc")
@@ -304,15 +326,28 @@ RUN_MODES = [
     ("exe_run", "Make a standalone executable and run it", "Make exe and run",
      "Builds the standalone executable into dist/, then starts it in a terminal on its own, "
      "outside the DevKit, the way someone double-clicking it would."),
+    ("tests", "Test all samples", "Test all",
+     "Runs every sample next to the file (<name>.in / .out, <name>.2.in..., a tests/ or samples/ folder) "
+     "and gives each a verdict: accepted, wrong answer, time limit exceeded or runtime error."),
     ("check", "Check against expected output", "Check",
      "Runs with the Input box (or <name>.in) and compares what it prints with the Expected output box "
      "(or <name>.out / <name>.ans), like an online judge."),
     ("bench", "Benchmark (time several runs)", "Benchmark",
      "Runs the program several times with its output hidden, then shows the fastest, median and slowest run."),
+    ("compare", "Compare optimisation levels", "Compare",
+     "Builds the program at -O0, -O2 and -O3, runs each several times with the Input box, and shows "
+     "how much faster and bigger each level is."),
     ("debug", "Debug in a terminal (GDB / LLDB)", "Debug",
      "Builds a -O0 -g copy into build/ and opens it in the debugger in a terminal. "
      "Type run, break main, next, print x."),
+    ("asm", "Show assembly", "Assembly",
+     "Compiles the file to assembly (nothing runs) and shows it with each source line above its "
+     "instructions. Choose -O2 to see what the optimiser really makes of your code."),
+    ("vec", "Vectorisation report", "Vec report",
+     "Asks GCC which loops it turned into SIMD instructions (4 or 8 numbers at once) and why the "
+     "others were not. Uses -O3 if you chose less. Nothing runs."),
 ]
+NO_RUN_MODES = ("asm", "vec")
 MODE_KEYS = [m[0] for m in RUN_MODES]
 MODE_TEXT = {m[0]: m[1] for m in RUN_MODES}
 MODE_BUTTON = {m[0]: m[2] for m in RUN_MODES}
@@ -323,7 +358,7 @@ def standalone_options(opts: BuildOptions) -> BuildOptions:
     """Options for an executable meant to leave the DevKit: optimised, no debug data,
     stripped, and linked so it does not need GCC's DLLs or shared libraries.
     macOS forbids fully static programs, so only the GCC runtime is linked in there."""
-    return replace(opts, optimisation="-O2", debug=False, ub_trap=False, werror=False,
+    return replace(opts, optimisation="-O2", debug=False, ub_trap=False, werror=False, sanitize=False,
                    static=not system.IS_MAC, static_runtime=system.IS_MAC, strip=True)
 
 
@@ -340,6 +375,45 @@ def debug_options(opts: BuildOptions) -> BuildOptions:
 def debug_path(main: Path) -> Path:
     suffix = ".exe" if system.IS_WINDOWS else ""
     return main.parent / "build" / (main.stem + "-debug" + suffix)
+
+
+def assembly_options(opts: BuildOptions) -> BuildOptions:
+    """-g is needed for the .loc lines that map instructions back to source lines."""
+    return replace(opts, debug=True, static=False, static_runtime=False, strip=False, werror=False, sanitize=False)
+
+
+def assembly_path(main: Path) -> Path:
+    return main.parent / "build" / (main.stem + ".s")
+
+
+def intel_syntax_ok() -> bool:
+    """-masm=intel exists only for x86 targets (not for Apple Silicon or ARM Linux)."""
+    import platform
+    return platform.machine().lower() in ("x86_64", "amd64", "i386", "i686", "x86")
+
+
+def assembly_command(compiler: str, source: Path, output: Path, opts: BuildOptions) -> list[str]:
+    """Compile one file to assembly: build_command's flags, then -S instead of linking."""
+    cmd = build_command(compiler, [source], output, assembly_options(opts))
+    cmd = [c for c in cmd if c not in ("-lm",)]
+    extra = ["-S", "-fno-asynchronous-unwind-tables"]
+    if intel_syntax_ok():
+        extra.append("-masm=intel")              # mov eax, 1  rather than  movl $1, %eax
+    return cmd[:1] + extra + cmd[1:]
+
+
+def vectorise_options(opts: BuildOptions) -> BuildOptions:
+    opt = opts.optimisation if opts.optimisation in ("-O3", "-Ofast") else "-O3"
+    return replace(opts, optimisation=opt, debug=False, static=False, static_runtime=False, strip=False,
+                   werror=False, sanitize=False)
+
+
+def vectorise_command(compiler: str, source: Path, opts: BuildOptions) -> list[str]:
+    """Compile (no link) with GCC's loop vectorisation report on stderr; the object is thrown away."""
+    obj = source.parent / "build" / (source.stem + ".vec.o")
+    cmd = build_command(compiler, [source], obj, vectorise_options(opts))
+    cmd = [c for c in cmd if c not in ("-lm",)]
+    return cmd[:1] + ["-c", "-fopt-info-vec-optimized", "-fopt-info-vec-missed"] + cmd[1:]
 
 
 def find_debugger() -> str | None:
@@ -417,3 +491,177 @@ def describe_exit(code: int) -> str:
         except ValueError:
             return f"killed by signal {-code}"
     return f"exit code {code}"
+
+
+# ------------------------------------------------------------------ peak memory
+RUNNER_SOURCE = Path(__file__).resolve().with_name("runner.c")
+_helper_lock = threading.Lock()
+_helper_failed: set[str] = set()
+
+
+def memory_helper() -> str | None:
+    """Path of the devkit-run helper (devkit/runner.c), compiled once with the user's GCC
+    into ~/.cdevkit/bin. None on Windows (not needed there) or if it cannot be built:
+    the run then simply shows no memory figure."""
+    if system.IS_WINDOWS:
+        return None
+    import hashlib
+    try:
+        source = RUNNER_SOURCE.read_bytes()
+    except OSError:
+        return None
+    out = system.APP_DIR / "bin" / f"devkit-run-{hashlib.sha256(source).hexdigest()[:10]}"
+    with _helper_lock:
+        if out.is_file():
+            return str(out)
+        compiler = find_compiler("c")
+        if not compiler or str(out) in _helper_failed:
+            return None
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        rc, _ = system.run_capture([compiler, "-O2", "-o", str(tmp), str(RUNNER_SOURCE)],
+                                   env=system.toolchain_env(), timeout=60)
+        if rc != 0 or not tmp.is_file():
+            _helper_failed.add(str(out))
+            return None
+        tmp.replace(out)
+        return str(out)
+
+
+# ------------------------------------------------------------------ all samples
+@dataclass
+class Sample:
+    name: str                  # shown in the table: "sample", "2", "tests/03"
+    input: Path | None         # None: the program gets an empty stdin
+    expected: Path
+
+
+_ANSWER_SUFFIXES = (".out", ".ans", ".a", ".answer", ".expected")
+
+
+def _natural(text: str) -> list:
+    """Sort key where '2' comes before '10'."""
+    import re
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", text)]
+
+
+def _answer_for(inp: Path) -> Path | None:
+    for suf in _ANSWER_SUFFIXES:
+        cand = inp.with_suffix(suf)
+        if cand.is_file():
+            return cand
+    return None
+
+
+SAMPLE_FOLDERS = ("tests", "samples", "test", "sample", "data")
+
+
+def find_samples(main: Path) -> list[Sample]:
+    """Every (input, expected output) pair for `main`, in the layouts judges and courses use:
+
+    * <name>.in + <name>.out (or .ans): the single sample of 1.4.0;
+    * <name>.2.in, <name>-2.in, <name>_2.in + the same with .out: numbered samples;
+    * a folder tests/, samples/, test/, sample/, data/ or <name>/ next to the file, holding
+      any X.in with X.out (USACO's 1.in / 1.out), or <name>-X.in when several programs share it.
+    An expected file without an input (<name>.out alone) runs with an empty stdin."""
+    folder, stem = main.parent, main.stem
+    found: dict[Path, Sample] = {}
+
+    def add(name: str, inp: Path | None, exp: Path | None) -> None:
+        if exp and exp.resolve() not in found:
+            found[exp.resolve()] = Sample(name, inp, exp)
+
+    single_in = folder / f"{stem}.in"
+    add("sample", single_in if single_in.is_file() else None,
+        _answer_for(single_in) if single_in.is_file() else next(
+            (folder / f"{stem}{suf}" for suf in (".out", ".ans") if (folder / f"{stem}{suf}").is_file()), None))
+    try:
+        entries = sorted(folder.iterdir(), key=lambda p: _natural(p.name))
+    except OSError:
+        entries = []
+    numbered = []
+    for p in entries:
+        middle = p.stem[len(stem):]
+        if (p.suffix.lower() == ".in" and p.stem.startswith(stem) and middle[:1] in (".", "-", "_")
+                and middle[1:] and p.is_file()):
+            numbered.append((middle[1:], p))
+    for name, p in sorted(numbered, key=lambda t: _natural(t[0])):
+        add(name, p, _answer_for(p))
+    # Other programs in the folder: their samples in a shared tests/ folder are not ours.
+    others = {p.stem for p in entries if p.stem != stem and detect_language(p)}
+
+    def owner(name: str) -> str | None:
+        for sep in ("-", "_"):
+            if sep in name:
+                return name.split(sep, 1)[0]
+        return None
+    for sub in [*(folder / d for d in SAMPLE_FOLDERS), folder / stem]:
+        if not sub.is_dir():
+            continue
+        ins = sorted((p for p in sub.iterdir() if p.is_file() and p.suffix.lower() == ".in"),
+                     key=lambda p: _natural(p.name))
+        mine = [p for p in ins if owner(p.stem) == stem]
+        for p in mine or [p for p in ins if owner(p.stem) not in others]:
+            add(f"{sub.name}/{p.stem}", p, _answer_for(p))
+    return list(found.values())
+
+
+@dataclass
+class RunResult:
+    rc: int | None             # None: the program could not start
+    output: str
+    seconds: float
+    peak_bytes: int | None = None
+    timed_out: bool = False
+
+
+def verdict(result: RunResult, expected: str) -> tuple[str, str]:
+    """('AC' | 'WA' | 'TLE' | 'RE', detail) the way an online judge says it."""
+    if result.timed_out:
+        return "TLE", f"still running after {result.seconds:.2f} s"
+    if result.rc is None:
+        return "RE", "could not start the program"
+    if result.rc != 0:
+        return "RE", describe_exit(result.rc)
+    same, why = compare_output(result.output, expected)
+    return ("AC", why) if same else ("WA", why)
+
+
+VERDICT_TEXT = {"AC": "Accepted", "WA": "Wrong answer", "TLE": "Time limit exceeded", "RE": "Runtime error"}
+
+
+def format_seconds(t: float) -> str:
+    return f"{t * 1000:.0f} ms" if t < 1 else f"{t:.2f} s"
+
+
+# ------------------------------------------------------------- compare levels
+COMPARE_LEVELS = ["-O0", "-O2", "-O3"]
+
+
+def compare_options(opts: BuildOptions, level: str) -> BuildOptions:
+    """The user's options at another optimisation level. Sanitizers and the UB trap slow
+    every level down by a different amount, so they are left out of the comparison."""
+    return replace(opts, optimisation=level, sanitize=False, ub_trap=False, werror=False)
+
+
+def compare_path(main: Path, level: str) -> Path:
+    suffix = ".exe" if system.IS_WINDOWS else ""
+    return main.parent / "build" / f"{main.stem}{level}{suffix}"
+
+
+def compare_table(rows: list[tuple[str, list[float], int]]) -> list[str]:
+    """rows: (level, run times in seconds, executable size in bytes). The first row is the
+    reference: every speed-up is relative to it."""
+    if not rows:
+        return []
+    base = statistics.median(rows[0][1]) if rows[0][1] else 0
+    out = [f"{'level':<7}{'median':>11}{'fastest':>11}{'speed-up':>11}{'size':>11}"]
+    for level, times, size in rows:
+        if not times:
+            out.append(f"{level:<7}{'failed':>11}")
+            continue
+        med = statistics.median(times)
+        speed = f"{base / med:.1f}x" if med > 0 and base > 0 else "-"
+        out.append(f"{level:<7}{format_seconds(med):>11}{format_seconds(min(times)):>11}{speed:>11}"
+                   f"{system.format_bytes(size):>11}")
+    return out
