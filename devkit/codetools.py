@@ -163,6 +163,7 @@ def clean_assembly(text: str, source: Path, max_lines: int = 4000) -> list[str]:
     functions: list[tuple[str, list[str], bool]] = []   # (name, lines, has our code)
     name, body, ours, last_src = "", [], False, -1
     pending_src: int | None = None
+    is_stmt, statement_waiting = True, False       # .loc ... is_stmt 0/1 stays set until changed
 
     def close():
         if name and body:
@@ -182,10 +183,17 @@ def clean_assembly(text: str, source: Path, max_lines: int = 4000) -> list[str]:
             continue
         m = _LOC.match(st)
         if m:
+            if "is_stmt" in st:
+                is_stmt = "is_stmt 1" in st
+            # macOS can follow a statement's .loc with an "is_stmt 0" one before any instruction:
+            # the statement still waiting for its first instruction keeps it.
+            if statement_waiting and not is_stmt:
+                continue
             if m.group(1) in our_files:
                 pending_src = int(m.group(2))
             else:
                 pending_src = None
+            statement_waiting = is_stmt and pending_src is not None
             continue
         if st.startswith("."):
             lab = _LABEL_LINE.match(st)
@@ -200,8 +208,9 @@ def clean_assembly(text: str, source: Path, max_lines: int = 4000) -> list[str]:
         if lab:                                    # a new function (or global symbol)
             close()
             name, body, ours, last_src = lab.group(1), [], False, -1
-            pending_src = None
+            pending_src, statement_waiting = None, False
             continue
+        statement_waiting = False                  # this instruction takes the pending line
         if pending_src is not None and pending_src != last_src:
             code = src_lines[pending_src - 1].strip() if 0 < pending_src <= len(src_lines) else ""
             body.append(f"    ; {pending_src}: {code}")

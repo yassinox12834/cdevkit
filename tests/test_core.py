@@ -557,8 +557,9 @@ class CodeToolTests(unittest.TestCase):
             return codetools.clean_assembly(asm, src)
 
     def test_mac_local_labels_stay_inside_the_function(self):
-        lines = self.clean_sq('\t.text\n\t.file 1 "s.c"\n_sq:\nLVL0:\nLFB0:\n'
-                              '\t.loc 1 2 5\n\tmul w0, w0, w0\nLVL1:\n\tret\n')
+        # As GCC 16 wrote it on a macOS runner: line 3's "is_stmt 0" arrives before the mul of line 2.
+        lines = self.clean_sq('\t.text\nLtext0:\n\t.file 1 "s.c"\n_sq:\nLFB0:\n\t.loc 1 1 15\nLVL0:\n'
+                              '\t.loc 1 2 5\n\t.loc 1 3 1 is_stmt 0\n\tmul\tw0, w0, w0\nLVL1:\n\tret\nLFE0:\n')
         self.assertEqual(lines, ["_sq:", "    ; 2: return x * x;",
                                  "        mul w0, w0, w0", "        ret"])
 
