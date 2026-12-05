@@ -7,6 +7,7 @@ VS Code stays one click away for real projects.
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QRect, QRegularExpression, QSize, QStringListModel, Qt, QTimer, Signal
@@ -738,6 +739,19 @@ class CodeEditor(QPlainTextEdit):
 
 
 # --------------------------------------------------------------- the panel
+def replace_file(tmp: Path, target: Path, attempts: int = 20, pause: float = 0.05) -> None:
+    """tmp.replace(target), tried again for about a second: Windows refuses it while
+    another program (an antivirus, an indexer) has the target open."""
+    for attempt in range(attempts):
+        try:
+            tmp.replace(target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise                              # still locked: let save() report it
+            time.sleep(pause)
+
+
 class EditorPanel(QFrame):
     """The editor card: file name, unsaved dot, Find bar, and the file kept in sync with the disk.
 
@@ -892,7 +906,7 @@ class EditorPanel(QFrame):
             data = text.replace("\n", self._newline).encode("utf-8")
             tmp = self.path.with_name(self.path.name + ".devkit-tmp")
             tmp.write_bytes(data)
-            tmp.replace(self.path)                 # never a half-written file
+            replace_file(tmp, self.path)           # never a half-written file
         except OSError as exc:
             QToolTip.showText(self.b_save.mapToGlobal(self.b_save.rect().bottomLeft()), f"Not saved: {exc}")
             return False

@@ -126,8 +126,8 @@ def parse_diagnostics(lines: list[str], target: Path, cwd: Path | None = None) -
 # ----------------------------------------------------------------- assembly
 _FILE_DIRECTIVE = re.compile(r'^\s*\.file\s+(\d+)\s+"([^"]*)"(?:\s+"([^"]*)")?')
 _LOC = re.compile(r"^\s*\.loc\s+(\d+)\s+(\d+)")
-_LOCAL_LABEL = re.compile(r"\.L\w+")
-_LABEL_LINE = re.compile(r"^([A-Za-z_.$][\w.$@]*):\s*(?:#.*)?$")
+_LOCAL_LABEL = re.compile(r"\.L\w+|\bL[A-Z]*\d+\b")
+_LABEL_LINE = re.compile(r'^"?([A-Za-z_.$][\w.$@]*)"?:\s*(?:#.*)?$')   # GCC 16 on Windows writes "name":
 _SECTION = re.compile(r"^\.(text|data|bss)\b|^\.section\s+([^\s,]+)")
 
 
@@ -193,6 +193,10 @@ def clean_assembly(text: str, source: Path, max_lines: int = 4000) -> list[str]:
                 body.append(f"{lab.group(1)}:")
             continue
         lab = _LABEL_LINE.match(st)
+        if lab and _LOCAL_LABEL.fullmatch(lab.group(1)):    # macOS local label: no dot
+            if lab.group(1) in used_local and not lab.group(1).startswith("LC"):
+                body.append(f"{lab.group(1)}:")
+            continue
         if lab:                                    # a new function (or global symbol)
             close()
             name, body, ours, last_src = lab.group(1), [], False, -1

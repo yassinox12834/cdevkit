@@ -657,8 +657,11 @@ class LauncherWindowTests(unittest.TestCase):
             ed = self.window.editor_panel.editor
             replace_text(ed, ed.toPlainText().replace("v1", "v2"))
             self.window.save_file()
-            self.assertTrue(wait_until(lambda: "v2" in self.window.console.toPlainText()
-                                       and idle(self.window.tasks), 60))
+            ok = wait_until(lambda: "v2" in self.window.console.toPlainText()
+                            and idle(self.window.tasks), 60)
+            self.assertTrue(ok, f"dirty={self.window.editor_panel.dirty} busy={self.window.tasks.busy}\n"
+                                f"disk={(self.dir / 'again.c').read_text()!r}\n"
+                                f"console={self.window.console.toPlainText()!r}")
         finally:
             self.window.checks["run_on_save"].setChecked(False)
 

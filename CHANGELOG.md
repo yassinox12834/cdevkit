@@ -2,6 +2,25 @@
 
 All notable changes to C/C++ DevKit. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-05
+
+A bug-fix release: the **Show assembly** run mode on Windows and macOS, and saving from the editor on
+Windows. No new features.
+
+### Fixed
+- **Windows, GCC 16**: *Show assembly* reported `0 instructions` and showed no code. GCC 16 writes function
+  labels in quotes (`"sq":`), which were not recognised as functions.
+- **macOS**: *Show assembly* lost source lines and put code under the wrong heading. Local labels without a
+  leading dot (`LVL0:`, `LFB0:`) were read as the start of a new function.
+- **Windows, editor**: saving could fail with *Access is denied* while the file was briefly locked, leaving
+  the changes unsaved (and *Run again on every save* did nothing). The save is now retried for about a second.
+
+### Tests
+- The template and assembly tests use the compiler the app finds (Homebrew GCC on macOS) instead of plain
+  `gcc` / `g++`, which are Apple Clang there and have no `bits/stdc++.h`.
+- Two new tests feed macOS-style and quoted-label assembly to the cleaner, so both bugs are caught on every
+  platform without that compiler.
+
 ## [1.5.0] - 2026-11-30
 
 Name: **1.5.0 "Aqua"**. A new look, a built-in editor with autocomplete and parameter hints, a judge that tests
@@ -251,6 +270,7 @@ Name: **1.4.0 "Run modes"**. New features that change nothing you relied on, so 
 
 - First release: setup app (packs, configure, verify) and launcher.
 
+[1.5.1]: https://github.com/yassinox12834/cdevkit/compare/1.5.0...1.5.1
 [1.5.0]: https://github.com/yassinox12834/cdevkit/compare/1.4.0...1.5.0
 [1.4.0]: https://github.com/yassinox12834/cdevkit/compare/1.3.0...1.4.0
 [1.3.0]: https://github.com/yassinox12834/cdevkit/compare/1.2.0...1.3.0

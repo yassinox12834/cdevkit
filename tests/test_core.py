@@ -444,7 +444,7 @@ class NewFileTemplateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for t in templates.TEMPLATES:
                 src = templates.create(Path(tmp), t.key, t.key)[0]
-                cc = "gcc" if t.lang == "c" else "g++"
+                cc = toolchain.find_compiler(t.lang)
                 std = "-std=c17" if t.lang == "c" else "-std=c++17"
                 r = subprocess.run([cc, std, "-Wall", "-Wextra", "-Werror", str(src), "-o", str(src.with_suffix(".bin"))],
                                    capture_output=True, text=True)
@@ -455,7 +455,7 @@ class NewFileTemplateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src, sample, answer = templates.create(Path(tmp), "c", "cpp_contest")
             exe = src.with_suffix(".bin")
-            subprocess.run(["g++", "-std=c++17", str(src), "-o", str(exe)], check=True)
+            subprocess.run([toolchain.find_compiler("cpp"), "-std=c++17", str(src), "-o", str(exe)], check=True)
             out = subprocess.run([str(exe)], input=sample.read_text(), capture_output=True, text=True).stdout
             self.assertTrue(toolchain.compare_output(out, answer.read_text())[0])
 
@@ -549,6 +549,25 @@ class CodeToolTests(unittest.TestCase):
         self.assertIn("-c", vec)
         self.assertEqual(set(toolchain.NO_RUN_MODES) <= set(toolchain.MODE_KEYS), True)
 
+    def clean_sq(self, asm: str) -> list[str]:
+        """clean_assembly on hand-written assembly for a three-line sq(), no compiler needed."""
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "s.c"
+            src.write_text("int sq(int x) {\n    return x * x;\n}\n")
+            return codetools.clean_assembly(asm, src)
+
+    def test_mac_local_labels_stay_inside_the_function(self):
+        lines = self.clean_sq('\t.text\n\t.file 1 "s.c"\n_sq:\nLVL0:\nLFB0:\n'
+                              '\t.loc 1 2 5\n\tmul w0, w0, w0\nLVL1:\n\tret\n')
+        self.assertEqual(lines, ["_sq:", "    ; 2: return x * x;",
+                                 "        mul w0, w0, w0", "        ret"])
+
+    def test_quoted_function_labels_are_read(self):
+        lines = self.clean_sq('\t.text\n\t.file 1 "s.c"\n"sq":\n.LVL0:\n.LFB0:\n'
+                              '\t.loc 1 2 5\n\timul\tecx, ecx\n\tret\n')
+        self.assertEqual(lines, ["sq:", "    ; 2: return x * x;",
+                                 "        imul ecx, ecx", "        ret"])
+
     @unittest.skipUnless(HAS_GCC, "GCC not installed")
     def test_real_assembly_has_source_lines(self):
         with tempfile.TemporaryDirectory() as d:
@@ -556,11 +575,11 @@ class CodeToolTests(unittest.TestCase):
             src.write_text("int sq(int x) {\n    return x * x;\n}\n")
             out = toolchain.assembly_path(src)
             out.parent.mkdir()
-            cmd = toolchain.assembly_command("gcc", src, out, toolchain.BuildOptions(language="c", standard="c17",
+            cmd = toolchain.assembly_command(toolchain.find_compiler("c"), src, out, toolchain.BuildOptions(language="c", standard="c17",
                                                                                      optimisation="-O2"))
             subprocess.run(cmd, check=True, cwd=d)
             lines = codetools.clean_assembly(out.read_text(), src)
-        self.assertTrue(any(ln.startswith("sq") for ln in lines))
+        self.assertTrue(any(ln.startswith(("sq", "_sq")) for ln in lines))
         self.assertIn("    ; 2: return x * x;", lines)
         self.assertTrue(any("imul" in ln or "mul" in ln for ln in lines))
 

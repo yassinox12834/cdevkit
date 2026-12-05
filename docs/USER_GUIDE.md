@@ -1,6 +1,6 @@
 # C/C++ DevKit user guide
 
-This guide covers everything the two apps do, for version **1.5.0**. For installing, see the
+This guide covers everything the two apps do, for version **1.5.1**. For installing, see the
 [README](../README.md) and the guides in [docs/install/](install/). For how the code works inside, see
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
