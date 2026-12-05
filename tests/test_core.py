@@ -578,9 +578,10 @@ class CodeToolTests(unittest.TestCase):
             cmd = toolchain.assembly_command(toolchain.find_compiler("c"), src, out, toolchain.BuildOptions(language="c", standard="c17",
                                                                                      optimisation="-O2"))
             subprocess.run(cmd, check=True, cwd=d)
-            lines = codetools.clean_assembly(out.read_text(), src)
+            raw = out.read_text()
+            lines = codetools.clean_assembly(raw, src)
         self.assertTrue(any(ln.startswith(("sq", "_sq")) for ln in lines))
-        self.assertIn("    ; 2: return x * x;", lines)
+        self.assertIn("    ; 2: return x * x;", lines, "\nRAW ASSEMBLY:\n" + raw[:3000])
         self.assertTrue(any("imul" in ln or "mul" in ln for ln in lines))
 
 
