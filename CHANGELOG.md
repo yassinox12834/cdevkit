@@ -2,6 +2,19 @@
 
 All notable changes to C/C++ DevKit. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.5.2] - 2026-12-05
+
+A bug-fix release for **Show assembly** on macOS, which 1.5.1 did not fully fix.
+
+### Fixed
+- **macOS**: *Show assembly* put the instructions of a statement under a later line (the `return x * x;`
+  multiplication appeared under the closing brace). An `is_stmt 0` line marker no longer replaces a statement
+  line that has no instruction yet.
+
+### Tests
+- The macOS regression test now uses assembly taken from a macOS runner, and the real-compiler test prints
+  the raw assembly when it fails.
+
 ## [1.5.1] - 2026-12-05
 
 A bug-fix release: the **Show assembly** run mode on Windows and macOS, and saving from the editor on
@@ -11,7 +24,8 @@ Windows. No new features.
 - **Windows, GCC 16**: *Show assembly* reported `0 instructions` and showed no code. GCC 16 writes function
   labels in quotes (`"sq":`), which were not recognised as functions.
 - **macOS**: *Show assembly* lost source lines and put code under the wrong heading. Local labels without a
-  leading dot (`LVL0:`, `LFB0:`) were read as the start of a new function.
+  leading dot (`LVL0:`, `LFB0:`) were read as the start of a new function. (Source lines could still be
+  wrong on macOS: see 1.5.2.)
 - **Windows, editor**: saving could fail with *Access is denied* while the file was briefly locked, leaving
   the changes unsaved (and *Run again on every save* did nothing). The save is now retried for about a second.
 
@@ -270,6 +284,7 @@ Name: **1.4.0 "Run modes"**. New features that change nothing you relied on, so 
 
 - First release: setup app (packs, configure, verify) and launcher.
 
+[1.5.2]: https://github.com/yassinox12834/cdevkit/compare/1.5.1...1.5.2
 [1.5.1]: https://github.com/yassinox12834/cdevkit/compare/1.5.0...1.5.1
 [1.5.0]: https://github.com/yassinox12834/cdevkit/compare/1.4.0...1.5.0
 [1.4.0]: https://github.com/yassinox12834/cdevkit/compare/1.3.0...1.4.0

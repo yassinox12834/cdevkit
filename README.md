@@ -78,7 +78,7 @@ Full details in [CHANGELOG.md](CHANGELOG.md).
 
 ## Start
 
-For the version number, rely on the [latest GitHub release](https://github.com/yassinox12834/cdevkit/releases/latest). It is the reference; the badge above reads from it, and the files in this folder may be ahead of the last release. This README describes version **1.5.1**, and every version is listed in [CHANGELOG.md](CHANGELOG.md).
+For the version number, rely on the [latest GitHub release](https://github.com/yassinox12834/cdevkit/releases/latest). It is the reference; the badge above reads from it, and the files in this folder may be ahead of the last release. This README describes version **1.5.2**, and every version is listed in [CHANGELOG.md](CHANGELOG.md).
 
 You'll need:
 
